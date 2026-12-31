@@ -7,14 +7,20 @@
     "theme_color": "#10b981",
     "icons": [
         {
-            "src": "./assets/logo.svg",
-            "sizes": "any",
-            "type": "image/svg+xml"
+            "src": "./assets/player-192.png",
+            "sizes": "192x192",
+            "type": "image/png"
         },
         {
-            "src": "./assets/logo.png",
+            "src": "./assets/player-512.png",
             "sizes": "512x512",
             "type": "image/png"
+        },
+        {
+            "src": "./assets/player-512.png",
+            "sizes": "512x512",
+            "type": "image/png",
+            "purpose": "maskable"
         }
     ]
 }

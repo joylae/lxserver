@@ -1,3 +1,7 @@
+import { DOWNLOAD_QUALITY_PRIORITY } from '../music/downloadQuality'
+import { selectRecording } from '../music/playbackCacheSelection'
+import catalog = require('./catalog')
+import recording = require('./recording')
 import { withRatingIdentityLock } from '../rating/ratingIdentityLock'
 import { writeRating, writeRatingUnlocked, recordRatingBackfillFailure, flushRatingSnapshot, readRatings, resolveStoredRatingId } from '../rating/ratingService'
 import { lookupLocalLyrics } from '@/server/music/localLyrics'
@@ -1414,23 +1418,25 @@ class SubsonicHandler {
                 const requestedName = p.get('name')?.trim()
                 if ((method === 'createPlaylist' && !playlistId && !requestedName) || (p.has('name') && !requestedName)) return error('Playlist name cannot be empty', 10)
                 const additions = await Promise.all(requested.map(id => this.findMusicById(user, id)))
-                if (additions.some(m => !m)) return error('Song not found')
+                if (!additions.every(m => m != null)) return error('Song not found')
                 for (const m of additions) if (m && !isLocalSong(m.music.id)) this.cacheOnlineSong(m.music)
                 const newId = playlistId || `lpl_${crypto.randomUUID()}`
                 const removeIndexes = this.getListParams(p, 'songIndexToRemove').map(Number)
-                let songs = existingSongs || []
-                if (global.lx.config['subsonic.hideDisliked']) songs = await this.filterDislikedSongs(user, songs)
+                const view = (await this.playlistView(user, data))(existingSongs || [], playlistId)
+                const songs = view.songs
                 if (removeIndexes.some(i => !Number.isInteger(i) || i < 0 || i >= songs.length)) return error('Invalid songIndexToRemove', 0)
-                const removed = new Set([...removeIndexes.map(i => songs[i].id), ...this.getListParams(p, 'songIdToRemove')])
+                const removed = view.remove(removeIndexes, this.getListParams(p, 'songIdToRemove'))
                 const ids = (method === 'createPlaylist' ? [] : (existingSongs || []).map(m => m.id)).filter(id => !removed.has(id))
                 // A storage switch or an unavailable NAS must not erase hidden references during an edit.
                 if (method !== 'createPlaylist') {
                     for (const id of overlay?.ids || []) if (isLocalSong(id) && !removed.has(id) && !ids.includes(id)) ids.push(id)
                 }
-                const added = requested.filter(id => !ids.includes(id))
-                const at = p.has('songIndexToAdd') ? Number(p.get('songIndexToAdd')) : ids.length
-                if (!Number.isInteger(at) || at < 0 || at > ids.length) return error('Invalid songIndexToAdd', 0)
-                ids.splice(at, 0, ...new Set(added))
+                const keptIds = new Set(ids)
+                const remaining = (existingSongs || []).filter(m => keptIds.has(m.id))
+                const added = catalog.additions(remaining, additions.map(hit => hit.music)).map(m => m.id)
+                const index = p.has('songIndexToAdd') ? Number(p.get('songIndexToAdd')) : null
+                if (index !== null && (!Number.isInteger(index) || index < 0 || index > ids.length)) return error('Invalid songIndexToAdd', 0)
+                ids.splice(index === null ? ids.length : view.insertAt(index, ids), 0, ...new Set(added))
                 const now = new Date().toISOString()
                 const hasOnline = ids.some(id => !isLocalSong(id))
                 let standalone = overlay?.standalone ?? !existingSongs
@@ -1447,7 +1453,7 @@ class SubsonicHandler {
                     const manager = getUserSpace(user).listManage
                     const onlineRemoved = [...removed].filter(id => !isLocalSong(id))
                     if (onlineRemoved.length) await manager.listDataManage.listMusicRemove(newId, onlineRemoved)
-                    const onlineAdded = additions.filter(m => m && !isLocalSong(m.music.id)).map(m => m!.music)
+                    const onlineAdded = additions.filter(m => m && added.includes(m.music.id) && !isLocalSong(m.music.id)).map(m => m.music)
                     if (onlineAdded.length) await manager.listDataManage.listMusicAdd(newId, onlineAdded, 'bottom')
                     const order = ids.filter(id => !isLocalSong(id))
                     if (order.length) await manager.listDataManage.listMusicUpdatePosition(newId, 0, order)
@@ -1491,36 +1497,56 @@ class SubsonicHandler {
             }
             const max = Math.max(0, Number(p.get('maxBitRate') || p.get('maxBitrate')) || 0)
             const offset = Math.max(0, Number(p.get('timeOffset')) || 0)
-            if (global.lx.config['subsonic.transcode.enabled'] && (this.shouldTranscodeFormat(p, track.filename) || (max > 0 && track.bitRate > max) || offset > 0)) {
+            const fmt = this.getRequestedAudioFormat(p)
+            const lossless = /[.](flac|wav|ape)$/i.test(track.filename)
+            if (method === 'stream' && !max && (!fmt || fmt === 'flac') && !lossless && track.platformId &&
+                global.lx.config['subsonic.playCacheFirst'] !== false) {
+                const copy = new URLSearchParams(p)
+                copy.set('id', track.platformId)
+                await this.handleStream(req, res, user, copy, format, method, track)
+                return true
+            }
+            if (global.lx.config['subsonic.transcode.enabled'] && ((fmt !== 'flac' && this.shouldTranscodeFormat(p, track.filename)) ||
+                (max > 0 && (lossless || track.bitRate > max)) || offset > 0)) {
                 if (!await probeFfmpeg()) return error('ffmpeg is unavailable', 0)
                 if (method === 'download') res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(track.title + '.' + (this.getRequestedAudioFormat(p) || 'mp3'))}`)
-                await this.transcodeStream(req, res, localFile(track)!, max || 320, format, offset, this.getRequestedAudioFormat(p) || 'mp3')
+                const path = localFile(track)
+                if (!path) return error('Local track not found')
+                await this.transcodeStream(req, res, path, max || 320, format, offset, fmt === 'flac' && (!lossless || max) ? 'mp3' : fmt || 'mp3')
             } else serveLocalTrack(req, res, track, method === 'download')
             return true
         }
         if (id.startsWith('lalb_') && ['getAlbum', 'getMusicDirectory', 'getAlbumInfo', 'getAlbumInfo2', 'getCoverArt'].includes(method)) {
-            const tracks = (await getLocalTracks(user)).filter(t => t.albumId === id).sort((a, b) => a.discNumber - b.discNumber || a.track - b.track || a.title.localeCompare(b.title))
+            const tracks = catalog.localGroup(await getLocalTracks(user), id).sort((a: LocalTrack, b: LocalTrack) => a.discNumber - b.discNumber || a.track - b.track || a.title.localeCompare(b.title))
             if (!tracks.length) return error('Local album not found')
             if (method === 'getCoverArt') { const copy = new URLSearchParams(p); copy.set('id', tracks[0].id); return this.handleLocalRequest(req, res, user, copy, format, method) }
             if (method.startsWith('getAlbumInfo')) return send({ albumInfo: { notes: 'NAS 本地专辑' } })
-            const album = localAlbums(tracks)[0]
-            const songs = tracks.map(t => localSong(t, user))
+            const album = catalog.localAlbums(tracks, this.parseDuration)[0]
+            album.id = id
+            const songs = catalog.songs(tracks.map(localMusic))
+                .map(m => ({ ...localSong(m.meta.localTrack, user), albumId: id, parent: id }))
             return method === 'getAlbum' ? send({ album: { ...album, song: songs } }) : send({ directory: { ...album, child: songs } })
         }
         if (id.startsWith('lart_')) {
-            const tracks = (await getLocalTracks(user)).filter(t => t.artistId === id)
+            const tracks = catalog.localGroup(await getLocalTracks(user), id)
             if (!tracks.length) return error('Local artist not found')
-            if (method === 'getArtist') return send({ artist: { ...localArtists(tracks)[0], album: localAlbums(tracks) } })
-            if (method === 'getMusicDirectory') return send({ directory: { id, name: tracks[0].albumArtist, child: localAlbums(tracks) } })
+            if (method === 'getArtist' || method === 'getMusicDirectory') {
+                const artist = catalog.artists(localArtists(tracks), this.parseDuration)[0]
+                const albums = catalog.localAlbums(tracks, this.parseDuration)
+                const songCount = catalog.songs(tracks.map(localMusic)).length
+                return method === 'getArtist'
+                    ? send({ artist: { ...artist, id, albumCount: albums.length, songCount, album: albums } })
+                    : send({ directory: { id, name: artist.name, child: albums } })
+            }
             if (method === 'getArtistInfo' || method === 'getArtistInfo2') return send({ [method === 'getArtistInfo2' ? 'artistInfo2' : 'artistInfo']: { biography: 'NAS 本地音乐艺术家' } })
             if (method === 'getCoverArt') { const copy = new URLSearchParams(p); copy.set('id', tracks[0].id); return this.handleLocalRequest(req, res, user, copy, format, method) }
         }
         if ((localScope && ['getAlbumList', 'getAlbumList2', 'getArtists', 'getArtistList', 'getIndexes', 'getRandomSongs', 'getSongsByGenre', 'getSongsByGenre2', 'getGenres'].includes(method)) || (method === 'getMusicDirectory' && ['local', 'nas'].includes(id))) {
             let tracks = await getLocalTracks(user)
             if (p.get('genre')) tracks = tracks.filter(t => t.genre === p.get('genre'))
-            if (method === 'getMusicDirectory') return send({ directory: { id, name: 'NAS 本地音乐', child: localAlbums(tracks) } })
+            if (method === 'getMusicDirectory') return send({ directory: { id, name: 'NAS 本地音乐', child: catalog.localAlbums(tracks, this.parseDuration) } })
             if (method.startsWith('getAlbumList')) {
-                let albums = localAlbums(tracks)
+                let albums = catalog.localAlbums(tracks, this.parseDuration)
                 const type = p.get('type') || 'newest'
                 if (type === 'recent' || type === 'frequent') {
                     const history = readScrobbles(user).filter(h => tracks.some(t => t.id === h.id))
@@ -1542,7 +1568,7 @@ class SubsonicHandler {
             }
             if (['getArtists', 'getArtistList', 'getIndexes'].includes(method)) {
                 const groups = new Map<string, any[]>()
-                for (const artist of localArtists(tracks).sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'))) {
+                for (const artist of this.artistRows(this.collectArtists(user, [], [], tracks, {})).sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'))) {
                     const key = getArtistIndexKey(artist.name)
                     groups.set(key, [...(groups.get(key) || []), artist])
                 }
@@ -1554,6 +1580,7 @@ class SubsonicHandler {
                 this.sendResponse(res, { genres: { children: { genre: genres.map(g => ({ attrs: { songCount: g.songCount, albumCount: g.albumCount }, children: g.value })) } } }, format)
                 return true
             }
+        tracks = catalog.songs(tracks.map(localMusic)).map(m => m.meta.localTrack)
             if (method === 'getRandomSongs') tracks = tracks.slice().sort(() => Math.random() - 0.5)
             return send({ [method === 'getRandomSongs' ? 'randomSongs' : 'songsByGenre']: { song: page(tracks, method === 'getRandomSongs' ? 'size' : 'count').map(t => localSong(t, user)) } })
         }
@@ -1682,7 +1709,7 @@ class SubsonicHandler {
      */
     private musicToSongFlat(music: LX.Music.MusicInfo, parentId: string, artistIdOverride?: string, username?: string) {
         const meta = (music as any).meta || {}
-        if (meta.localTrack && username) return { ...localSong(meta.localTrack, username), parent: parentId, userRating: this.userRatingsCache.get(username)?.[localRatingId(meta.localTrack)] || 0 }
+        if (meta.localTrack && username) return { ...localSong(meta.localTrack, username), parent: parentId, artistId: artistIdOverride || meta.localTrack.artistId, userRating: this.userRatingsCache.get(username)?.[localRatingId(meta.localTrack)] || 0 }
 
         const id = music.id
         const singer = music.singer || 'Unknown Artist'
@@ -1754,33 +1781,34 @@ class SubsonicHandler {
         }
     }
 
+    private trackQualities(music: any) {
+        const meta = music.meta || {}
+        for (const entries of [music.types, music._types, meta.qualitys, meta.types, meta._types, music._qualitys, meta._qualitys]) {
+            if (entries && typeof entries === 'object' && Object.keys(entries).length)
+                return entries
+        }
+        return []
+    }
+
+    private hasTrackQuality(entries: any, quality: string) {
+        return Array.isArray(entries)
+            ? entries.some(item => item === quality || item?.type === quality || item?.name === quality)
+            : Boolean(entries[quality])
+    }
     /**
      * 从歌曲元数据中检测并提取最佳音质配置
      */
     private getBestQualityMeta(music: LX.Music.MusicInfo) {
         const meta = (music as any).meta || {}
-        const qualitys = (music as any).types || (music as any)._types || meta.qualitys || meta.types || meta._types || (music as any)._qualitys || meta._qualitys || []
+        const qualitys = this.trackQualities(music)
 
         const qMap: Record<string, { bitRate: number, suffix: string, contentType: string }> = {
-            'master': { bitRate: 2304, suffix: 'flac', contentType: 'audio/flac' },
-            'atmos_plus': { bitRate: 1500, suffix: 'mp4', contentType: 'audio/mp4' },
-            'atmos': { bitRate: 1000, suffix: 'mp4', contentType: 'audio/mp4' },
-            'hires': { bitRate: 2304, suffix: 'flac', contentType: 'audio/flac' },
-            'flac24bit': { bitRate: 2304, suffix: 'flac', contentType: 'audio/flac' },
             'flac': { bitRate: 999, suffix: 'flac', contentType: 'audio/flac' },
             '320k': { bitRate: 320, suffix: 'mp3', contentType: 'audio/mpeg' },
             '192k': { bitRate: 192, suffix: 'mp3', contentType: 'audio/mpeg' },
             '128k': { bitRate: 128, suffix: 'mp3', contentType: 'audio/mpeg' },
         }
 
-        const hasQuality = (q: string) => {
-            if (Array.isArray(qualitys)) {
-                return qualitys.some((item: any) => item === q || item?.type === q || item?.name === q)
-            } else if (qualitys && typeof qualitys === 'object') {
-                return Boolean((qualitys as any)[q])
-            }
-            return false
-        }
 
         const withSize = (quality: { bitRate: number, suffix: string, contentType: string }, key?: string) => {
             const detail = Array.isArray(qualitys)
@@ -1799,8 +1827,8 @@ class SubsonicHandler {
         }
 
         // 尝试按优先级匹配最佳音质
-        for (const q of ['master', 'atmos_plus', 'atmos', 'hires', 'flac24bit', 'flac', '320k', '192k', '128k']) {
-            if (hasQuality(q)) {
+        for (const q of DOWNLOAD_QUALITY_PRIORITY) {
+            if (this.hasTrackQuality(qualitys, q)) {
                 return withSize(qMap[q], q)
             }
         }
@@ -1943,7 +1971,7 @@ class SubsonicHandler {
         const customRoot = customDir ? path.resolve(customDir) : null
         const includeCache = global.lx.config['subsonic.cachePlaylist'] === true
         const id = customOnly ? 'custom-library' : 'local-library'
-        const tracks = (await getLocalTracks(username)).filter(t => {
+        const files = (await getLocalTracks(username)).filter(t => {
             const root = path.resolve(t.root)
             // Built-in storage takes precedence when a custom directory points at it.
             const isMusic = root === musicDir
@@ -1951,6 +1979,7 @@ class SubsonicHandler {
             const isCustom = root === customRoot && !isMusic && !isCache
             return customOnly ? isCustom : isMusic || (includeCache && isCache)
         }).sort((a, b) => a.title.localeCompare(b.title, 'zh-Hans-CN') || a.id.localeCompare(b.id))
+        const tracks = catalog.songs(files.map(localMusic)).map(m => m.meta.localTrack)
         const state = includeSongs && tracks.length ? readLocalState(username) : undefined
         return {
             meta: {
@@ -2058,10 +2087,16 @@ class SubsonicHandler {
         return global.lx.config['subsonic.ratingPlaylists'] !== false
     }
 
+    private async playlistView(username: string, lists: Awaited<ReturnType<typeof this.getSubsonicListData>>) {
+        const rows = [...lists.loveList, ...lists.defaultList, ...lists.userList.flatMap(list => list.list || [])]
+        const visible = global.lx.config['subsonic.hideDisliked'] ? await this.filterDislikedSongs(username, rows) : rows
+        return catalog.playlistView(visible)
+    }
+
     private async handleGetPlaylists(res: http.ServerResponse, username: string, format: string) {
         const userSpace = getUserSpace(username)
         const listData = await this.getSubsonicListData(username)
-        // subsonicLog.debug(`[Subsonic] handleGetPlaylists for ${username}: default=${listData.defaultList.length}, love=${listData.loveList.length}, userLists=${listData.userList.length}`)
+        const view = await this.playlistView(username, listData)
 
         const buildPlaylist = (id: string, name: string, musics: any[], created?: string, coverArt?: string) => ({
             id,
@@ -2085,7 +2120,7 @@ class SubsonicHandler {
         }
 
         if (listData.defaultList.length > 0) {
-            const musics = listData.defaultList
+            const musics = view(listData.defaultList).songs
             const coverArt = (musics[0] as any)?.meta?.picUrl || (musics[0] as any)?.img || 'logo'
             playlists.push(buildPlaylist('default', '默认列表', musics, undefined, coverArt))
         }
@@ -2093,13 +2128,13 @@ class SubsonicHandler {
         // 为避免与前端侧边栏折叠面板标题「我的收藏」(见 public/music/index.html) 重名，
         // 此处 love 列表命名为「我的喜爱」，与面板内部 ♥ 列表显示名称保持一致。
         {
-            const musics = listData.loveList
+            const musics = view(listData.loveList).songs
             const coverArt = (musics[0] as any)?.meta?.picUrl || (musics[0] as any)?.img || 'logo'
             playlists.push(buildPlaylist('love', '我的喜爱', musics, undefined, coverArt))
         }
 
         for (const list of listData.userList) {
-            const musics = (list.list || []) as LX.Music.MusicInfo[]
+            const musics = view(list.list || [], list.id).songs
             const coverArt = (list as any).Album || (list as any).picUrl || (musics[0] as any)?.meta?.picUrl || (musics[0] as any)?.img || 'logo'
             playlists.push(buildPlaylist(
                 list.id,
@@ -2137,7 +2172,7 @@ class SubsonicHandler {
             try {
                 const groups = await this.getRatingPlaylistSongs(username)
                 for (let star = 1; star <= 5; star++) {
-                    const musics = groups.get(star) || []
+                    const musics = catalog.songs(groups.get(star) || [])
                     // 与 default 歌单一致：不暴露 0 首的虚拟歌单，避免客户端歌单列表里出现空星级。
                     // 直接打开指定 rating_N 仍返回空列表（handleGetPlaylist / getMusicDirectory 不受影响）。
                     if (!musics.length) continue
@@ -2186,7 +2221,7 @@ class SubsonicHandler {
             const star = parseInt(id.slice(SubsonicHandler.RATING_PLAYLIST_PREFIX.length), 10)
             if (!(star >= 1 && star <= 5)) return this.sendError(res, 70, 'Rating playlist not found', format)
             const groups = await this.getRatingPlaylistSongs(username)
-            const musics = groups.get(star) || []
+            const musics = catalog.songs(groups.get(star) || [])
             const actualRatings = (await this.getUserSubsonicMeta(username)).ratings
             // 优先展示真实评分，没有评分的屏蔽项以 1 星展示。
             const entry = musics.map((m: LX.Music.MusicInfo) => ({
@@ -2237,10 +2272,7 @@ class SubsonicHandler {
             }
         }
 
-        // [dislike] 命中不喜欢规则的歌曲从歌单中剔除
-        if (global.lx.config['subsonic.hideDisliked']) {
-            musics = await this.filterDislikedSongs(username, musics)
-        }
+        musics = (await this.playlistView(username, listData))(musics, id).songs
 
         const playlistMeta = {
             id,
@@ -2279,8 +2311,9 @@ class SubsonicHandler {
             }
 
             const currentMusics = await userSpace.listManage.listDataManage.getListMusics(playlistId)
+            const view = (await this.playlistView(username, listData))(currentMusics, playlistId)
             const removeIndexes = this.getListParams(params, 'songIndexToRemove').map(Number)
-            if (removeIndexes.some(index => !Number.isInteger(index) || index < 0 || index >= currentMusics.length)) {
+            if (removeIndexes.some(index => !Number.isInteger(index) || index < 0 || index >= view.songs.length)) {
                 return this.sendError(res, 0, 'Invalid songIndexToRemove', format)
             }
             // The original Subsonic API removes by zero-based index. A number of
@@ -2310,24 +2343,20 @@ class SubsonicHandler {
                 changed = true
             }
 
-            const removeIds = [...new Set([
-                ...removeIndexes.map(index => currentMusics[index].id),
-                ...requestedRemoveIds,
-            ])]
+            const removed = view.remove(removeIndexes, requestedRemoveIds)
+            const removeIds = [...removed]
+            const remaining = currentMusics.map(m => m.id).filter(id => !removed.has(id))
             if (removeIds.length) {
                 await userSpace.listManage.listDataManage.listMusicRemove(playlistId, removeIds)
                 changed = true
             }
 
-            if (addMusics.length) {
+            const additions = catalog.additions(currentMusics.filter(m => !removed.has(m.id)), addMusics)
+            if (additions.length) {
                 const location = getUserConfig(username)['list.addMusicLocationType']
-                await userSpace.listManage.listDataManage.listMusicAdd(playlistId, addMusics, location)
+                await userSpace.listManage.listDataManage.listMusicAdd(playlistId, additions, location)
                 if (addIndex !== null) {
-                    await userSpace.listManage.listDataManage.listMusicUpdatePosition(
-                        playlistId,
-                        addIndex,
-                        addMusics.map(music => music.id),
-                    )
+                    await userSpace.listManage.listDataManage.listMusicUpdatePosition(playlistId, view.insertAt(addIndex, remaining), additions.map(music => music.id))
                 }
                 changed = true
             }
@@ -2359,7 +2388,7 @@ class SubsonicHandler {
             })
             if (musics.length) {
                 const location = getUserConfig(username)['list.addMusicLocationType']
-                await userSpace.listManage.listDataManage.listMusicAdd(playlistId, musics, location)
+                await userSpace.listManage.listDataManage.listMusicAdd(playlistId, catalog.songs(musics), location)
             }
             await userSpace.listManage.createSnapshot()
 
@@ -2409,8 +2438,8 @@ class SubsonicHandler {
         const cached = playlistDetailCache.get(id)
         if (cached && Date.now() - cached.ts < PLAYLIST_DETAIL_TTL) {
             const musics = cached.data.list.map((song: any) => this.normalizeLeaderboardSong({ ...song, meta: { ...song.meta } }, source))
-            return global.lx.config['subsonic.hideDisliked']
-                ? (await this.filterDislikedSongs(username, musics)).length : musics.length
+            return catalog.songs(global.lx.config['subsonic.hideDisliked']
+                ? await this.filterDislikedSongs(username, musics) : musics).length
         }
         const count = typeof total === 'number' || typeof total === 'string' ? Number(total) : NaN
         return Number.isSafeInteger(count) && count >= 0 ? count : 0
@@ -2548,6 +2577,7 @@ class SubsonicHandler {
                 musics = await this.filterDislikedSongs(username, musics)
             }
 
+            musics = catalog.songs(musics)
             const coverArt = (musics[0] as any)?.img || 'logo'
 
             const playlistMeta = {
@@ -2650,6 +2680,7 @@ class SubsonicHandler {
             if (global.lx.config['subsonic.hideDisliked']) {
                 musics = await this.filterDislikedSongs(username, musics)
             }
+            musics = catalog.songs(musics)
             const coverArt = (musics[0] as any)?.img || detail?.info?.img || 'logo'
             const playlistMeta = {
                 id,
@@ -2753,6 +2784,32 @@ class SubsonicHandler {
         return this.sendResponse(res, { albumInfo: { attrs: info } }, format)
     }
 
+    private mergeAlbumArtist(album: { artist: string, artistId: string }, music: any) {
+        const name = String(music?.singer || '').trim()
+        if (!name || name === 'Unknown Artist' || name === '未知歌手')
+            return
+        if (album.artist !== 'Unknown Artist' && catalog.artistKey(album.artist) !== catalog.artistKey(name)) {
+            album.artist = '群星'
+            album.artistId = 'artist_群星'
+            return
+        }
+        if (album.artist === 'Unknown Artist' || music.singerId) {
+            album.artist = name
+            album.artistId = music.singerId ? `art_${music.source}_${music.singerId}` : `artist_${name.split('、')[0].trim()}`
+        }
+    }
+
+    private albumArtist(list: any[], fallback?: any) {
+        const result = { artist: 'Unknown Artist', artistId: 'artist_Unknown Artist' }
+        for (const music of list || [])
+            this.mergeAlbumArtist(result, music)
+        if (fallback && (result.artist === 'Unknown Artist' || result.artist === fallback.artistName)) {
+            this.mergeAlbumArtist(result, {
+                singer: fallback.artistName, singerId: fallback.singerId, source: fallback.source || 'wy'
+            })
+        }
+        return result
+    }
     // getAlbum: 返回 album + song[] 格式（音流等客户端期望的格式）
     private async handleGetAlbum(res: http.ServerResponse, username: string, params: URLSearchParams, format: string) {
         const id = params.get('id')
@@ -2765,6 +2822,11 @@ class SubsonicHandler {
         let listName = 'Unknown'
         let albumPublishTime: string | undefined
 
+        let albumInfo
+        const mergeTracks = /^(alb_|lib-alb_|album_)/.test(id) && !id.startsWith('alb_tx_playlist_')
+        const saved: any[] = mergeTracks ? [listData.loveList, listData.defaultList, ...listData.userList.map(l => l.list || [])]
+            .flat().filter((m: any) => !m.meta?.localTrack) : []
+        const seed = saved.find(m => catalog.albumId(m) === id)
         if (id === 'love') {
             musics = listData.loveList
             listName = '我的收藏'
@@ -2778,12 +2840,14 @@ class SubsonicHandler {
             const album = libAlbums.find((a: any) => String(a.id) === realId || String(a.meta?.albumId) === realId)
             if (album) {
                 listName = album.name
+                albumInfo = album
                 albumPublishTime = album.publishTime
                 // library 歌曲是原始字段，需要映射成 MusicInfo 兼容格式
                 musics = (album.list || []).map((s: any) => ({
                     id: `${s.source}_${s.songmid || s.songId}`,
                     name: s.name,
                     singer: s.singer,
+                    singerId: s.singerId,
                     source: s.source,
                     songmid: s.songmid,
                     interval: s.interval || '0',
@@ -2803,6 +2867,8 @@ class SubsonicHandler {
                     if (albMid && musicSdk[albSource]?.extendDetail?.getAlbumSongs) {
                         try {
                             const data = await musicSdk[albSource].extendDetail.getAlbumSongs(albMid)
+                            if (data.artistName)
+                                albumInfo = data
                             musics = (data.list || []).map((s: any) => ({
                                 ...s,
                                 id: `${albSource}_${s.songmid || s.songId}`,
@@ -2892,6 +2958,7 @@ class SubsonicHandler {
             if (musicSdk[source]?.extendDetail?.getAlbumSongs) {
                 try {
                     const data = await musicSdk[source].extendDetail.getAlbumSongs(realId)
+                    albumInfo = data
                     // subsonicLog.debug(`[Subsonic] getAlbum SDK Response: name=${data?.name}, songCount=${data?.list?.length}`)
                     musics = (data.list || []).map((s: any) => ({
                         ...s,
@@ -2910,7 +2977,7 @@ class SubsonicHandler {
 
             // [兜底] 单曲专辑（无专辑信息的歌以 alb_<source>_<songId> 出现在播放历史里）：
             // SDK 取不到曲目时按单曲解析，避免点进去一片空白
-            if (!musics || musics.length === 0) {
+            if (!seed && !musics.length) {
                 const single = await this.findMusicById(username, `${source}_${realId}`).catch(() => null)
                 if (single) {
                     musics = [single.music]
@@ -2958,6 +3025,7 @@ class SubsonicHandler {
                     // 仅当在线结果更完整时才替换，避免接口异常时反而丢数据
                     if (fullList.length > musics.length) {
                         musics = fullList as any
+                        albumInfo = data
                         if (data.name) listName = data.name
                         albumPublishTime = data.publishTime || albumPublishTime
                     }
@@ -2989,18 +3057,34 @@ class SubsonicHandler {
             }
         }
 
+        if (mergeTracks) {
+            if (!musics.length && seed)
+                listName = seed.meta?.albumName || seed.albumName || seed.name
+            const credit = albumInfo?.artistName || seed?.singer || this.albumArtist(musics).artist
+            const target = {
+                id, name: listName, artist: credit, year: catalog.year(albumPublishTime || seed?.year),
+                artistId: seed?.singerId ? 'art_' + seed.source + '_' + seed.singerId : undefined
+            }
+            const related = catalog.albumTracks(target, saved, await getLocalTracks(username))
+            musics = [...musics, ...related]
+        }
         // [dislike] 命中不喜欢规则的歌曲从专辑曲目中剔除
         if (global.lx.config['subsonic.hideDisliked']) {
             musics = await this.filterDislikedSongs(username, musics)
         }
 
+        if (mergeTracks) {
+            const preferred = global.lx.config['subsonic.hideDisliked'] ? await this.filterDislikedSongs(username, saved) : saved
+            musics = catalog.preferredSongs(musics, preferred)
+        } else {
+            musics = catalog.songs(musics)
+        }
         const albumMeta = {
             id,
             name: listName,
             title: listName,
             album: listName,
-            artist: (musics.length === 1) ? musics[0].singer : 'LX Music',
-            artistId: (musics.length === 1) ? ((musics[0] as any).singerId ? `art_${musics[0].source}_${(musics[0] as any).singerId}` : `artist_${(musics[0].singer || '').split('、')[0]}`) : 'artist_lxmusic',
+            ...this.albumArtist(musics, albumInfo),
             songCount: musics.length,
             duration: musics.reduce((sum: number, m: any) => sum + this.parseDuration(m.interval), 0),
             created: new Date().toISOString(),
@@ -3008,14 +3092,19 @@ class SubsonicHandler {
             coverArt: (musics[0] as any)?.meta?.picUrl || (musics[0] as any)?.img || id,
             isDir: true,
             playCount: 0,
-            year: albumPublishTime ? parseInt(albumPublishTime.split(/[/-]/)[0]) : ((musics[0] as any)?.year || (musics[0] as any)?.meta?.year),
+            year: catalog.year(albumPublishTime || (musics[0] as any)?.year || (musics[0]?.meta as any)?.year),
+        }
+        const albumSong = (m: any) => {
+            const song = this.musicToSongFlat(m, id, undefined, username)
+            if (mergeTracks) song.albumId = id
+            return song
         }
 
         if (format === 'json') {
             return this.sendResponse(res, {
                 album: {
                     ...albumMeta,
-                    song: musics.map((m: LX.Music.MusicInfo) => this.musicToSongFlat(m, id, albumMeta.artistId, username)),
+                    song: musics.map(albumSong),
                 },
             }, format)
         }
@@ -3024,7 +3113,7 @@ class SubsonicHandler {
             album: {
                 attrs: albumMeta,
                 children: {
-                    song: musics.map((m: LX.Music.MusicInfo) => this.musicToSongXml(m, id, albumMeta.artistId, username)),
+                    song: musics.map(m => ({ attrs: albumSong(m) })),
                 },
             },
         }, format)
@@ -3179,6 +3268,8 @@ class SubsonicHandler {
         if (global.lx.config['subsonic.hideDisliked'] && !ratingStar) {
             musics = await this.filterDislikedSongs(username, musics)
         }
+        const isPlaylist = id === 'default' || id === 'love' || listData.userList.some(list => list.id === id)
+        musics = isPlaylist ? (await this.playlistView(username, listData))(musics, id).songs : catalog.songs(musics)
         const actualRatings = ratingStar ? (await this.getUserSubsonicMeta(username)).ratings : {}
         // 保留真实评分，没有评分的屏蔽项以 1 星展示。
         const toSong = (m: LX.Music.MusicInfo) => {
@@ -3259,6 +3350,7 @@ class SubsonicHandler {
                 const list = (data?.list || []).map((s: any) => ({
                     source,
                     singer: s.singer,
+                    singerId: s.singerId,
                     name: s.name,
                     albumName: s.albumName || alb.name || data.name,
                     albumId: s.albumMid || albMid,
@@ -3373,7 +3465,7 @@ class SubsonicHandler {
         // 本地收藏有专门的入口（客户端的收藏/媒体库），无需在推荐列表里重复出现；
         // 推荐池翻完即为空，客户端自然停止滚动。
         if (recommendPool.length > 0) {
-            albums = recommendPool.slice(offset, offset + size)
+            albums = catalog.albums(recommendPool, this.parseDuration).slice(offset, offset + size)
         } else {
             // 推荐池为空（type 不是推荐类，或推荐接口失败）→ 回退到本地收藏库
             // 补全本地专辑库缺失的曲目列表（星标回写可能只存了名称/封面，导致 0 首）
@@ -3382,15 +3474,12 @@ class SubsonicHandler {
 
             const buildAlbum = (album: any) => {
                 const source = album.source || 'wy'
-                const primarySinger = (album.artistName || '').split('、')[0] || 'LX Music'
-                const artistId = album.singerId ? `art_${source}_${album.singerId}` : `artist_${primarySinger}`
                 return {
                     id: `alb_${source}_${album.id}`,
                     name: album.name,
                     title: album.name,
                     album: album.name,
-                    artist: album.artistName || 'LX Music',
-                    artistId: artistId,
+                    ...this.albumArtist(album.list, album),
                     isDir: true,
                     coverArt: album.picUrl || album.meta?.picUrl || this.buildAlbumCoverUrl(source, String(album.id)) || `alb_${source}_${album.id}`,
                     songCount: (album.list || []).length,
@@ -3415,6 +3504,8 @@ class SubsonicHandler {
                 }
             }
 
+            const local = await getLocalTracks(username)
+            pool = catalog.albums([...pool, ...catalog.localAlbums(local, this.parseDuration)], this.parseDuration)
             if (type === 'random') {
                 for (let i = pool.length - 1; i > 0; i--) {
                     const j = Math.floor(Math.random() * (i + 1))
@@ -3450,6 +3541,7 @@ class SubsonicHandler {
      * 只收录带 albumId 的条目：没有 albumId 的专辑点进去拿不到曲目，宁可不显示。
      */
     private async buildLocalAlbums(username: string, includeOnlineCache: boolean): Promise<any[]> {
+        const songIds = new Set()
         const collect = (songs: any[], out: Map<string, any>) => {
             for (const m of songs) {
                 if (!m) continue
@@ -3457,20 +3549,22 @@ class SubsonicHandler {
                 const albumName = String((m as any)?.meta?.albumName || (m as any)?.albumName || '').trim()
                 const albumId = String((m as any)?.meta?.albumId || (m as any)?.albumId || '').trim()
                 if (!albumId || !albumName || albumName === 'Unknown Album') continue
+                if (m.id && songIds.has(m.id)) continue
+                if (m.id) songIds.add(m.id)
                 const key = `${source}_${albumId}`
                 const exist = out.get(key)
                 if (exist) {
+                    this.mergeAlbumArtist(exist, m)
                     exist.songCount += 1
                     continue
                 }
-                const primarySinger = String(m.singer || '').split('、')[0] || 'LX Music'
                 out.set(key, {
                     id: `alb_${source}_${albumId}`,
                     name: albumName,
                     title: albumName,
                     album: albumName,
-                    artist: m.singer || 'LX Music',
-                    artistId: (m as any).singerId ? `art_${source}_${(m as any).singerId}` : `artist_${primarySinger}`,
+                    ...this.albumArtist([m]),
+                    year: catalog.year(m.year || m.meta?.year),
                     isDir: true,
                     coverArt: (m as any)?.meta?.picUrl || (m as any)?.img || `alb_${source}_${albumId}`,
                     songCount: 1,
@@ -3517,8 +3611,6 @@ class SubsonicHandler {
         const libArtists = await this.getLibraryData(username, 'artists')
         const libAlbums = await this.getLibraryData(username, 'albums')
         const meta = await this.getUserSubsonicMeta(username)
-        const starredArtistSet = new Set<string>(meta.starredArtists || [])
-        const starredArtistNameSet = new Set<string>(meta.starredArtistNames || [])
 
         // 1. 汇总本地所有歌曲
         const allSongs: LX.Music.MusicInfo[] = []
@@ -3536,6 +3628,7 @@ class SubsonicHandler {
                     id: `${s.source || albSource}_${s.songmid || s.songId}`,
                     name: s.name,
                     singer: s.singer,
+                    singerId: s.singerId,
                     source: s.source || albSource,
                     songmid: s.songmid,
                     interval: s.interval || '0',
@@ -3549,6 +3642,13 @@ class SubsonicHandler {
             }
         }
 
+        const files = await getLocalTracks(username)
+        return this.collectArtists(username, allSongs, libArtists, files, meta)
+    }
+
+    private collectArtists(username: string, allSongs: LX.Music.MusicInfo[], libArtists: any[], files: LocalTrack[], meta: { starredArtists?: string[], starredArtistNames?: string[] }, redirects?: Map<string, string>) {
+        const starredArtistSet = new Set(meta.starredArtists || [])
+        const starredArtistNameSet = new Set(meta.starredArtistNames || [])
         // 2. 聚合歌手
         const artistsMap = new Map<string, {
             id: string
@@ -3562,7 +3662,7 @@ class SubsonicHandler {
             songs: LX.Music.MusicInfo[]
         }>()
 
-        const ensure = (id: string, name: string, source: string, singerId: string, picUrl: string) => {
+        const ensure = (id: string, name: string, source = '', singerId = '', picUrl = '') => {
             let entry = artistsMap.get(id)
             if (!entry) {
                 entry = {
@@ -3612,59 +3712,22 @@ class SubsonicHandler {
             }
         }
 
-        // [修复] 同名条目合并：收藏歌手库用规范 id（art_源_平台ID），本地曲目反推用名字型 id（artist_名字），
-        // 两者会在客户端变成两个同名歌手，且收藏那条通常是 0 专辑 0 歌曲（点进去一片空白）。
-        // 这里把同名条目并入规范条目：曲目 / 专辑 / 星标 / 头像合并，保留规范 id 以便继续走平台数据。
-        const buckets = new Map<string, any[]>()
-        for (const entry of artistsMap.values()) {
-            const key = normalizeSingerName(toSimplified(entry.name || ''))
-            if (!key) continue
-            if (!buckets.has(key)) buckets.set(key, [])
-            buckets.get(key)!.push(entry)
+        const stars = readLocalState(username).starred
+        for (const file of files) {
+            const entry = ensure(file.artistId, file.albumArtist)
+            entry.songs.push(localMusic(file))
+            entry.albumKeys.add(file.album)
+            entry.starred = !!stars[file.artistId]
         }
 
-        const mergedList: any[] = []
-        for (const group of buckets.values()) {
-            if (group.length === 1) {
-                mergedList.push(group[0])
-                continue
-            }
-            // 主条目优先取规范 id（art_ 前缀，能走平台数据），其次取本地曲目最多的
-            const sorted = group.slice().sort((a, b) => {
-                const av = a.id.startsWith('art_') ? 0 : 1
-                const bv = b.id.startsWith('art_') ? 0 : 1
-                if (av !== bv) return av - bv
-                return (b.songCount || 0) - (a.songCount || 0)
-            })
-            const main = sorted[0]
-            const seenSongs = new Set<string>((main.songs || []).map((s: any) => String(s?.id || '')))
-            for (const other of sorted.slice(1)) {
-                for (const s of other.songs || []) {
-                    const sid = String(s?.id || '')
-                    if (sid && seenSongs.has(sid)) continue
-                    if (sid) seenSongs.add(sid)
-                    main.songs.push(s)
-                }
-                for (const k of other.albumKeys || []) main.albumKeys.add(k)
-                main.starred = main.starred || other.starred
-                if (!main.picUrl && other.picUrl) main.picUrl = other.picUrl
-                if (!main.singerId && other.singerId) main.singerId = other.singerId
-            }
-            main.songCount = main.songs.length
-            mergedList.push(main)
-        }
-
-        return mergedList
+        return catalog.artists(Array.from(artistsMap.values()), this.parseDuration, redirects)
     }
 
     /**
      * 歌手列表接口：收藏歌手 + 本地曲目反推出的歌手聚合，albumCount / songCount 取真实值。
      */
-    private async handleGetArtists(res: http.ServerResponse, username: string, format: string) {
-        // [修改] 歌手列表 = 收藏歌手 + 本地曲目反推出的歌手，albumCount / songCount 取真实值
-        const entries = await this.buildArtistDirectory(username)
-
-        const artists: any[] = entries
+    private artistRows(entries: { id: string, name: string, albumKeys: Set<string>, songCount: number, picUrl?: string, starred?: boolean }[]) {
+        return entries
             .filter(a => a.name && a.name !== 'Unknown Artist')
             .map(a => ({
                 id: a.id,
@@ -3676,10 +3739,12 @@ class SubsonicHandler {
                 artistImageUrl: a.picUrl ? downscaleAvatarUrl(a.picUrl) : undefined,
                 ...(a.starred ? { starred: new Date().toISOString() } : {}),
             }))
+    }
+
+    private async handleGetArtists(res: http.ServerResponse, username: string, format: string) {
+        const artists = this.artistRows(await this.buildArtistDirectory(username))
             .sort((x, y) => x.name.localeCompare(y.name, 'zh-Hans-CN'))
 
-        artists.push(...localArtists(await getLocalTracks(username)))
-        artists.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'))
 
         // 按索引分组：中文按拼音首字母归入 A-Z，
         // 避免中文歌手全部挤在 “#” 里导致客户端字母索引失效
@@ -3749,7 +3814,7 @@ class SubsonicHandler {
         //    不再依赖在线寻址——寻址走音源搜索接口，偶发失败会让整页专辑/歌曲栏空白。
         const directory = await this.buildArtistDirectory(username)
         const localEntry = directory.find(a => a.id === id)
-            || (singerName && singerName !== 'Unknown' ? directory.find(a => a.name === singerName) : undefined)
+            || (singerName && singerName !== 'Unknown' ? directory.find(a => catalog.artistKey(a.name) === catalog.artistKey(singerName)) : undefined)
         if (localEntry && (!singerName || singerName === 'Unknown')) singerName = localEntry.name
 
         if (!artistId && singerName && singerName !== 'Unknown') {
@@ -3793,7 +3858,9 @@ class SubsonicHandler {
         //    只配了 1 个源时行为不变（单源）。
         const sourceTargets: Array<{ source: string, id: string }> = []
         if (artistId && artistId !== singerName) sourceTargets.push({ source, id: artistId })
-        if (singerName && singerName !== 'Unknown' && getOrderedSingerSources().length > 1) {
+        const conflictingArtist = directory.some(a => a.source === source && a.singerId && a.id !== resolvedId &&
+            catalog.artistKey(a.name) === catalog.artistKey(singerName))
+        if (!conflictingArtist && singerName && singerName !== 'Unknown' && getOrderedSingerSources().length > 1) {
             const hits = await resolveSingerSources(singerName).catch(() => [] as any[])
             for (const h of hits) {
                 if (!sourceTargets.some(t => t.source === h.source)) {
@@ -3879,16 +3946,11 @@ class SubsonicHandler {
                 }
             }
 
-            // 合并各源结果：专辑按归一化专辑名去重，歌曲按「归一歌名 + 主歌手」去重，主源版本胜出
-            const seenAlbum = new Set<string>()
-            const seenSong = new Set<string>()
             for (let i = 0; i < perSource.length; i++) {
                 const src = sourceTargets[i].source
 
                 for (const alb of perSource[i].albums) {
-                    const key = normalizeSingerName(alb.name)
-                    if (!key || seenAlbum.has(key)) continue
-                    seenAlbum.add(key)
+                    if (!alb.name || !(alb.id || alb.albumMid)) continue
                     albums.push({
                         id: `alb_${src}_${alb.id || alb.albumMid}`,
                         name: alb.name,
@@ -3899,53 +3961,37 @@ class SubsonicHandler {
                         songCount: alb.total || 0,
                         coverArt: alb.img || alb.picUrl || resolvedId,
                         isDir: true,
-                        year: alb.publishTime ? parseInt(String(alb.publishTime).split(/[/-]/)[0]) : undefined,
+                        year: catalog.year(alb.publishTime || alb.year),
                     })
                 }
 
                 for (const s of perSource[i].songs) {
-                    const dedupKey = `${normalizeSingerName(s.name)}@${normalizeSingerName(splitSingers(s.singer || '')[0] || '')}`
-                    if (seenSong.has(dedupKey)) continue
-                    seenSong.add(dedupKey)
-                    hotSongs.push({ ...s, id: `${src}_${s.songmid || s.songId}` } as any)
+                    hotSongs.push({ ...s, source: src, id: `${src}_${s.songmid || s.songId}` })
                 }
             }
         } catch (e) {
             subsonicLog.error(`[Subsonic] SDK Artist load error:`, e)
         }
 
-        // [歌手维度兜底] 在线数据缺失时，用本地聚合出的专辑 / 曲目填充，避免歌手页空白
-        if (localEntry) {
-            if (albums.length === 0) {
-                const groupMap = new Map<string, LX.Music.MusicInfo[]>()
-                for (const m of localEntry.songs) {
-                    const key = (m as any).meta?.albumName || (m as any).albumName || '未知专辑'
-                    if (!groupMap.has(key)) groupMap.set(key, [])
-                    groupMap.get(key)!.push(m)
-                }
-                albums = Array.from(groupMap.entries()).map(([name, songs]) => {
-                    const first = songs[0] as any
-                    const albumMid = first.meta?.albumId || first.albumMid || first.album?.mid
-                    // 有 albumMid 就用 alb_ 前缀（点开走 SDK 补全整张专辑），否则退回聚合 ID
-                    const albId = albumMid
-                        ? `alb_${first.source || source}_${albumMid}`
-                        : `album_${Buffer.from(`${name}__${singerName}`).toString('base64url').slice(0, 24)}`
-                    return {
-                        id: albId,
-                        name,
-                        title: name,
-                        album: name,
-                        artist: singerName,
-                        artistId: resolvedId,
-                        songCount: songs.length,
-                        coverArt: first.meta?.picUrl || first.img || albId,
-                        isDir: true,
-                    }
+        const entry = localEntry || (!conflictingArtist && directory.find(a =>
+            catalog.artistKey(a.name) === catalog.artistKey(singerName)))
+        const grouped = catalog.byAlbum(entry?.songs || [])
+        if (entry) {
+            for (const [albumId, tracks] of grouped) {
+                const first = tracks[0]
+                const name = first.meta?.albumName || first.albumName || first.album?.name || '未知专辑'
+                const file = first.meta?.localTrack
+                albums.push({
+                    id: albumId, name, title: name, album: name, artist: singerName, artistId: resolvedId,
+                    songCount: tracks.length, coverArt: file?.id || first.meta?.picUrl || first.img || albumId,
+                    year: file?.year || first.year, isDir: true
                 })
             }
-            if (hotSongs.length === 0) hotSongs = localEntry.songs
+            hotSongs.push(...entry.songs)
         }
 
+        const albumIds = new Map()
+        albums = catalog.albums(albums, this.parseDuration, grouped, albumIds)
         /* 
         // 构造一个虚拟专辑放置热门歌曲，这在多数 Subsonic 客户端中不仅能显示歌曲，还能保持列表整洁
         if (hotSongs.length > 0) {
@@ -3965,8 +4011,10 @@ class SubsonicHandler {
             hotSongs = await this.filterDislikedSongs(username, hotSongs)
         }
 
-        const artistStarred = starredArtistSet.has(resolvedId) ||
-            starredArtistNameSet.has(this.normalizeArtistName(singerName))
+        const savedSongs = new Set(entry?.songs)
+        hotSongs = catalog.preferredSongs(hotSongs, hotSongs.filter(m => savedSongs.has(m)))
+        const artistStarred = entry?.starred || starredArtistSet.has(resolvedId) ||
+            !conflictingArtist && starredArtistNameSet.has(this.normalizeArtistName(singerName))
         const artistInfo = {
             id,
             name: singerName,
@@ -3975,7 +4023,7 @@ class SubsonicHandler {
             coverArt: resolvedId,
             // [修复] 没有封面时不能把 ID 令牌塞进 artistImageUrl（它是 URL 字段），
             // 否则客户端会把它当图片直链去请求而必然失败；应留空让客户端回落到 coverArt
-            artistImageUrl: artistPic || undefined,
+            artistImageUrl: artistPic || entry?.picUrl || undefined,
             ...(artistStarred ? { starred: new Date().toISOString() } : {}),
         }
 
@@ -3984,12 +4032,17 @@ class SubsonicHandler {
         // 这里的关键：Subsonic getArtist 响应中可以包含 album 和 song
         // 音流等客户端会优先显示这些 song 在“歌曲”标签页或“热门”列表里
         // [修复] 传入 id 作为 artistIdOverride，确保歌曲显示与当前歌手页面归属匹配
+        const artistSong = (m: any) => {
+            const song = this.musicToSongFlat(m, id, id, username)
+            song.albumId = albumIds.get(catalog.albumId(m)) || song.albumId
+            return song
+        }
         if (format === 'json') {
             return this.sendResponse(res, {
                 artist: {
                     ...artistInfo,
                     album: albums,
-                    song: hotSongs.map((m: LX.Music.MusicInfo) => this.musicToSongFlat(m, id, id, username))
+                    song: hotSongs.map(artistSong)
                 },
             }, format)
         }
@@ -3998,7 +4051,7 @@ class SubsonicHandler {
                 attrs: artistInfo,
                 children: {
                     album: albums.map(a => ({ attrs: a })),
-                    song: hotSongs.map((m: LX.Music.MusicInfo) => this.musicToSongXml(m, id, id, username))
+                    song: hotSongs.map(m => ({ attrs: artistSong(m) }))
                 },
             },
         }, format)
@@ -4421,20 +4474,8 @@ class SubsonicHandler {
 
         // 同名多源合并：归一化姓名相同的不同平台条目合成一条，按 singer.sourcePriority 选代表
         if (mergeAcrossSources) {
-            const byName = new Map<string, any>()
-            for (const item of kept) {
-                const key = normalizeSingerName(toSimplified(item.name || ''))
-                if (!key) continue
-                const exist = byName.get(key)
-                if (!exist) {
-                    byName.set(key, item)
-                    continue
-                }
-                const ra = sourceRank.has(exist._source) ? sourceRank.get(exist._source)! : 99
-                const rb = sourceRank.has(item._source) ? sourceRank.get(item._source)! : 99
-                if (rb < ra) byName.set(key, item)
-            }
-            kept = Array.from(byName.values())
+            kept = catalog.groups(kept, false).map((group: typeof kept) => group.reduce((a, b) =>
+                (sourceRank.get(b._source) ?? 99) < (sourceRank.get(a._source) ?? 99) ? b : a))
         }
 
         return kept.slice(0, max).map(({ _source, _score, ...rest }) => rest)
@@ -4472,6 +4513,7 @@ class SubsonicHandler {
                             album: item.name || '',
                             artist: artistName,
                             artistId,
+                            year: catalog.year(item.publishTime || item.year),
                             isDir: true,
                             coverArt: item.picUrl || id,
                             songCount: item.size || 0,
@@ -4485,7 +4527,7 @@ class SubsonicHandler {
             } catch { /* 单源失败忽略 */ }
             return rows
         }))
-        return interleaveBySource(groups, max)
+        return catalog.albums(interleaveBySource(groups, Infinity), this.parseDuration).slice(0, max)
     }
 
     private async handleSearch(res: http.ServerResponse, username: string, params: URLSearchParams, format: string, method: string = 'search3') {
@@ -4546,6 +4588,9 @@ class SubsonicHandler {
             }
         }
 
+        const queryArtist = catalog.artistKey(cleanQuery)
+        const matchesArtist = (name: string) => String(name || '').toLowerCase().includes(queryForFilter) ||
+            (queryArtist && catalog.artistKey(name).includes(queryArtist))
         const queryForFilter = cleanQuery.toLowerCase()
 
         // 1. 汇总所有本地歌曲 (去重)
@@ -4578,6 +4623,7 @@ class SubsonicHandler {
                             id: songId,
                             name: s.name,
                             singer: s.singer,
+                            singerId: s.singerId,
                             source: source,
                             songmid: s.songmid,
                             interval: s.interval || '0',
@@ -4593,85 +4639,56 @@ class SubsonicHandler {
                 }
             }
         }
-        for (const track of await getLocalTracks(username)) {
+        const files = await getLocalTracks(username)
+        for (const track of files) {
             allSongsMap.set(track.id, { music: localMusic(track), listId: track.albumId })
         }
         if (nasOnly) for (const id of allSongsMap.keys()) if (!isLocalSong(id)) allSongsMap.delete(id)
         const allLocalSongs = Array.from(allSongsMap.values())
 
-        // 2. 汇总所有歌手 (去重)
-        const allArtistsMap = new Map<string, any>()
-        const libArtists = await this.getLibraryData(username, 'artists')
-        for (const a of nasOnly ? [] : libArtists) {
-            const id = `art_${a.source || 'wy'}_${a.id}`
-            allArtistsMap.set(id, {
-                id,
-                name: a.name,
-                coverArt: id,
-                artistImageUrl: a.picUrl || a.img,
-                albumCount: 0,
-            })
-        }
-        for (const { music } of allLocalSongs) {
-            if (isLocalSong(music.id)) continue
-            const singer = music.singer || 'Unknown Artist'
-            const primarySinger = (singer.split('、')[0] || 'Unknown Artist').trim()
-            const source = music.source
-            const artistId = (music as any).singerId ? `art_${source}_${(music as any).singerId}` : `artist_${primarySinger}`
-            if (!allArtistsMap.has(artistId)) {
-                allArtistsMap.set(artistId, {
-                    id: artistId,
-                    name: primarySinger,
-                    coverArt: artistId,
-                    albumCount: 0,
-                })
-            }
-        }
-        for (const a of localArtists(await getLocalTracks(username))) allArtistsMap.set(a.id, a)
-        const allLocalArtists = Array.from(allArtistsMap.values())
+        const artistIds = new Map()
+        const meta = nasOnly ? { starredArtists: [], starredAlbums: [] } : await this.getUserSubsonicMeta(username)
+        const libArtists = nasOnly ? [] : await this.getLibraryData(username, 'artists')
+        const musics = allLocalSongs.map(item => item.music)
+        const allLocalArtists: { id: string, name: string, albumCount: number }[] = this.artistRows(this.collectArtists(username, musics, libArtists, files, meta, artistIds))
+        if (!nasOnly && musics.some(m => !m.singer || m.singer === 'Unknown Artist'))
+            allLocalArtists.push({ id: 'artist_Unknown Artist', name: 'Unknown Artist', albumCount: 0 })
 
         // 3. 汇总所有专辑 (去重)
         const allAlbumsMap = new Map<string, any>()
         for (const alb of nasOnly ? [] : libAlbums) {
             const source = alb.source || 'wy'
-            const primarySinger = (alb.artistName || '').split('、')[0] || 'LX Music'
-            const artistId = alb.singerId ? `art_${source}_${alb.singerId}` : `artist_${primarySinger}`
             const albId = `alb_${source}_${alb.id}`
             allAlbumsMap.set(albId, {
                 id: albId,
                 name: alb.name,
                 title: alb.name,
                 album: alb.name,
-                artist: alb.artistName || 'LX Music',
-                artistId: artistId,
+                ...this.albumArtist(alb.list, alb),
                 isDir: true,
                 coverArt: alb.picUrl || alb.meta?.picUrl || albId,
-                songCount: (alb.list || []).length,
-                duration: (alb.list || []).reduce((s: number, m: any) => s + this.parseDuration(m.interval), 0),
+                songCount: 0,
+                duration: 0,
                 created: new Date().toISOString(),
                 playCount: 0,
-                year: alb.publishTime ? parseInt(String(alb.publishTime).split(/[/-]/)[0]) : undefined,
+                year: catalog.year(alb.publishTime || alb.year),
             })
         }
         for (const { music } of allLocalSongs) {
             if (isLocalSong(music.id)) continue
             const meta = (music as any).meta || {}
             const albumName = meta.albumName || (music as any).albumName || (music as any).album?.name
-            const rawAlbumId = (music as any).albumMid || (music as any).album?.mid || meta.albumId || (music as any).albumId || (music as any).album?.id
             if (albumName && albumName !== 'Unknown Album') {
-                const source = music.source
-                const albId = rawAlbumId ? `alb_${source}_${rawAlbumId}` : `album_${Buffer.from(`${albumName}__${music.singer}`).toString('base64url').slice(0, 24)}`
+                const albId = catalog.albumId(music)
                 if (!allAlbumsMap.has(albId)) {
-                    const primarySinger = (music.singer || '').split('、')[0] || 'Unknown Artist'
-                    const artistId = (music as any).singerId ? `art_${source}_${(music as any).singerId}` : `artist_${primarySinger}`
                     const picUrl = meta.picUrl || (music as any).img || (music as any).pic
                     allAlbumsMap.set(albId, {
                         id: albId,
                         name: albumName,
                         title: albumName,
                         album: albumName,
-                        artist: music.singer || 'Unknown Artist',
-                        artistId: artistId,
+                        ...this.albumArtist([music]),
+                        year: catalog.year((music as any).year || meta.year),
                         isDir: true,
                         coverArt: picUrl || albId,
                         songCount: 1,
@@ -4682,29 +4699,37 @@ class SubsonicHandler {
                 } else {
                     // [修复] 同一专辑的多首收藏需要累加，否则 songCount 恒为 1
                     const exist = allAlbumsMap.get(albId)!
+                    this.mergeAlbumArtist(exist, music)
                     exist.songCount += 1
                     exist.duration += this.parseDuration(music.interval)
                 }
             }
         }
-        for (const a of localAlbums(await getLocalTracks(username))) allAlbumsMap.set(a.id, a)
-        const allLocalAlbums = Array.from(allAlbumsMap.values())
+        for (const a of localAlbums(files)) allAlbumsMap.set(a.id, a)
+        const stars = readLocalState(username).starred
+        for (const id of [...(meta.starredAlbums || []), ...Object.keys(stars)]) {
+            const album = allAlbumsMap.get(id)
+            if (album) album.starred = stars[id] || new Date().toISOString()
+        }
+        const albumIds = new Map()
+        const groupedSongs = catalog.byAlbum(musics)
+        const allLocalAlbums = catalog.albums(Array.from(allAlbumsMap.values()), this.parseDuration, groupedSongs, albumIds)
 
         // 4. 执行本地检索过滤
         let matchedSongs = queryForFilter
             ? allLocalSongs.filter(({ music }) =>
                 music.name.toLowerCase().includes(queryForFilter) ||
-                music.singer.toLowerCase().includes(queryForFilter) ||
+                matchesArtist(music.singer) ||
                 ((music as any).meta?.albumName || '').toLowerCase().includes(queryForFilter)
             )
             : allLocalSongs
 
         let matchedArtists = queryForFilter
-            ? allLocalArtists.filter(a => a.name.toLowerCase().includes(queryForFilter))
+            ? allLocalArtists.filter(a => matchesArtist(a.name))
             : allLocalArtists
 
         let matchedAlbums = queryForFilter
-            ? allLocalAlbums.filter(a => a.name.toLowerCase().includes(queryForFilter) || a.artist.toLowerCase().includes(queryForFilter))
+            ? allLocalAlbums.filter(a => a.name.toLowerCase().includes(queryForFilter) || matchesArtist(a.artist))
             : allLocalAlbums
 
         // 5. 分页参数解析
@@ -4759,63 +4784,27 @@ class SubsonicHandler {
                         ? this.fetchOnlineSearchAlbums(cleanQuery, targetOnlineSources, albumOffset + albumCount)
                         : Promise.resolve([] as any[]),
                 ])
-                const artistIds = new Set(matchedArtists.map((a: any) => a.id))
-                for (const a of onlineArtists) {
-                    if (!artistIds.has(a.id)) { matchedArtists.push(a); artistIds.add(a.id) }
-                }
-                const albumIds = new Set(matchedAlbums.map((a: any) => a.id))
-                for (const a of onlineAlbums) {
-                    if (!albumIds.has(a.id)) { matchedAlbums.push(a); albumIds.add(a.id) }
-                }
+                matchedArtists = catalog.artists([...matchedArtists, ...onlineArtists], this.parseDuration, artistIds)
+                matchedAlbums = catalog.albums([...matchedAlbums, ...onlineAlbums], this.parseDuration, undefined, albumIds)
             }
         }
 
-        // [新增] 跨源同名去重：同一首歌常会被多个音源各返回一次（搜一次出现 5 份），
-        // 按「歌名 + 主歌手」归一后只保留一份，优先保留 subsonic.source.priority 中更靠前的源。
-        // 只合并"同名同歌手"的跨源重复，不合并不同版本（Live/Remix 等歌名本身不同）。
-        if (matchedSongs.length > 1) {
-            const rawPriority = global.lx.config['subsonic.source.priority']
-            const priority: string[] = Array.isArray(rawPriority) ? rawPriority : ['kw', 'tx', 'wy', 'mg', 'kg']
-            const rankOf = (src: string) => {
-                const i = priority.indexOf(src)
-                return i < 0 ? priority.length : i
-            }
-            const picked = new Map<string, { item: any, rank: number }>()
-            const order: string[] = []
-            for (const it of matchedSongs as any[]) {
-                const m = it.music || it
-                const key = isLocalSong(m.id) ? m.id : `${normalizeText(String(m.name || ''))}@${normalizeText(String((m.singer || '').split('、')[0] || ''))}`
-                const rank = rankOf(String(m.source || ''))
-                const prev = picked.get(key)
-                if (!prev) {
-                    picked.set(key, { item: it, rank })
-                    order.push(key)
-                } else if (rank < prev.rank) {
-                    picked.set(key, { item: it, rank })
-                }
-            }
-            const beforeCount = matchedSongs.length
-            if (order.length !== beforeCount) {
-                matchedSongs = order.map(k => picked.get(k)!.item)
-                subsonicLog.debug(`[Subsonic] 跨源去重: ${beforeCount} → ${matchedSongs.length} (query=${cleanQuery})`)
-            } else {
-                subsonicLog.debug(`[Subsonic] 跨源去重: 无重复 ${beforeCount} 条 (query=${cleanQuery}) 样例key=${Array.from(picked.keys()).slice(0, 3).join(' | ')}`)
-            }
+        if (global.lx.config['subsonic.hideDisliked'])
+            matchedSongs = await this.filterDislikedEntries(username, matchedSongs)
+        matchedSongs = catalog.entries(matchedSongs)
+        const resolve = (map: Map<string, string>, id: string) => map.get(map.get(id) || id) || map.get(id) || id
+        const links = (row: any) => ({
+            ...row, artistId: resolve(artistIds, row.artistId),
+            ...(row.albumId ? { albumId: resolve(albumIds, row.albumId) } : {})
+        })
+        const song = ({ music, listId }: typeof matchedSongs[number]) => {
+            const row = this.musicToSongFlat(music, listId, undefined, username)
+            if (row.albumId === listId && albumIds.has(catalog.albumId(music)))
+                row.albumId = catalog.albumId(music)
+            return links(row)
         }
-
-        // [dislike] 命中不喜欢规则的歌曲从搜索结果中剔除（放在分页之前，避免过滤后每页数量不足）
-        // matchedSongs 的元素是 { music, listId }，需取出 music 过滤后再映射回去
-        if (global.lx.config['subsonic.hideDisliked']) {
-            const entries = matchedSongs as Array<{ music: LX.Music.MusicInfo, listId: string }>
-            const kept = await this.filterDislikedSongs(username, entries.map(e => e.music))
-            if (kept.length !== entries.length) {
-                const keptIds = new Set(kept.map(m => m.id))
-                matchedSongs = entries.filter(e => keptIds.has(e.music.id)) as any
-            }
-        }
-
         const pagedArtists = artistCount > 0 ? matchedArtists.slice(artistOffset, artistOffset + artistCount) : []
-        const pagedAlbums = albumCount > 0 ? matchedAlbums.slice(albumOffset, albumOffset + albumCount) : []
+        const pagedAlbums = albumCount > 0 ? matchedAlbums.slice(albumOffset, albumOffset + albumCount).map(links) : []
         const pagedSongs = songCount > 0 ? matchedSongs.slice(songOffset, songOffset + songCount) : []
 
         const wrapKey = method === 'search' ? 'searchResult' : method === 'search2' ? 'searchResult2' : 'searchResult3'
@@ -4825,7 +4814,7 @@ class SubsonicHandler {
                 [wrapKey]: {
                     artist: pagedArtists,
                     album: pagedAlbums,
-                    song: pagedSongs.map(({ music, listId }) => this.musicToSongFlat(music, listId, undefined, username)),
+                    song: pagedSongs.map(song),
                 },
             }, format)
         }
@@ -4834,7 +4823,7 @@ class SubsonicHandler {
                 children: {
                     artist: pagedArtists.map(a => ({ attrs: a })),
                     album: pagedAlbums.map(a => ({ attrs: a })),
-                    song: pagedSongs.map(({ music, listId }) => this.musicToSongXml(music, listId, undefined, username)),
+                    song: pagedSongs.map(item => ({ attrs: song(item) })),
                 },
             },
         }, format)
@@ -5137,12 +5126,16 @@ class SubsonicHandler {
                     continue
                 }
                 if (!this.loveIdSets.has(username)) this.loveIdSets.set(username, new Set())
+                const favorites = (await userSpace.listManage.getListData()).loveList
+                const matches = catalog.playlistView([...favorites, resolved])(favorites).remove([], [resolved.id])
                 if (isStar) {
+                    if (matches.size) continue
                     await userSpace.listManage.listDataManage.listMusicAdd('love', [resolved], location)
                     this.loveIdSets.get(username)!.add(resolved.id)
                 } else {
-                    await userSpace.listManage.listDataManage.listMusicRemove('love', [resolved.id])
-                    this.loveIdSets.get(username)!.delete(resolved.id)
+                    if (!matches.size) continue
+                    await userSpace.listManage.listDataManage.listMusicRemove('love', [...matches])
+                    for (const member of matches) this.loveIdSets.get(username)?.delete(member)
                 }
                 const fromSource = hit!.listId === 'online'
                 debugLog(`[Subsonic Debug] ${action} 歌曲 ${id} -> ${isStar ? '已加入' : '已移出'}我的收藏(love) 《${resolved.name}》${fromSource ? ' (从源取回)' : ''}(user=${username})`)
@@ -5654,7 +5647,7 @@ class SubsonicHandler {
 
         // [已星标歌手] 优先来自本地歌手库匹配；库为空或歌手不在库中时，用已存名字兜底合成条目
         const seenArtistNames = new Set<string>()
-        const mappedArtists: Array<{ id: string, name: string, coverArt: string }> = []
+        let mappedArtists = []
         const pushArtist = (id: string, name: string) => {
             const nk = this.normalizeArtistName(name)
             if (seenArtistNames.has(nk)) return
@@ -5674,17 +5667,14 @@ class SubsonicHandler {
             pushArtist(`artist_${encodeURIComponent(name)}`, name)
         }
 
-        const mappedAlbums = libAlbums
+        let mappedAlbums = libAlbums
             .filter(a => starredAlbumSet.has(`alb_${(a.source || 'wy')}_${a.id}`))
             .map(a => {
                 const source = a.source || 'wy'
-                const primarySinger = (a.artistName || '').split('、')[0] || 'Unknown Artist'
-                const artistId = a.singerId ? `art_${source}_${a.singerId}` : `artist_${primarySinger}`
                 return {
                     id: `alb_${source}_${a.id}`,
                     name: a.name,
-                    artist: a.artistName,
-                    artistId: artistId,
+                ...this.albumArtist(a.list, a),
                     coverArt: a.picUrl || `alb_${source}_${a.id}`
                 }
             })
@@ -5694,12 +5684,15 @@ class SubsonicHandler {
         mappedAlbums.push(...localAlbums(localTracks).filter(a => localStars[a.id]))
         mappedArtists.push(...localArtists(localTracks).filter(a => localStars[a.id]))
 
+        mappedArtists = catalog.artists(mappedArtists, this.parseDuration)
+        mappedAlbums = catalog.albums(mappedAlbums, this.parseDuration)
         // [dislike] 收藏列表同样过滤不喜欢的歌曲
         let filteredSongs = allSongs
         if (global.lx.config['subsonic.hideDisliked']) {
             filteredSongs = await this.filterDislikedEntries(username, allSongs)
         }
 
+        filteredSongs = catalog.entries(filteredSongs)
         const wrapKey = isV2 ? 'starred2' : 'starred'
 
         if (format === 'json') {
@@ -5792,11 +5785,11 @@ class SubsonicHandler {
         const visible = await this.filterDislikedEntries(username, entries)
         const meta = await this.getUserSubsonicMeta(username)
         const threshold = Number(global.lx.config['subsonic.dislikeRating'] ?? 1)
-        return visible.filter(({ music }) => {
+        return catalog.entries(visible.filter(({ music }) => {
             const track = (music.meta as any)?.localTrack
             const rating = meta.ratings[track ? localRatingId(track) : music.id] || 0
             return !(threshold > 0 && rating > 0 && rating <= threshold)
-        })
+        }))
     }
 
     private async renderRandomSongs(res: http.ServerResponse, picked: { music: LX.Music.MusicInfo, listId: string }[], format: string, rootKey: string = 'randomSongs', username?: string) {
@@ -5997,7 +5990,8 @@ class SubsonicHandler {
         const cfg = global.lx.config
         const asList = (v: any, fb: string[]): string[] => {
             const arr = Array.isArray(v) ? v.map(String) : String(v || '').split(',').map((s: string) => s.trim()).filter(Boolean)
-            return arr.length ? arr : fb
+            const allowed = arr.filter(q => DOWNLOAD_QUALITY_PRIORITY.includes(q))
+            return allowed.length ? allowed : fb
         }
         const globalPriority = asList(cfg['subsonic.quality.priority'], ['flac', '320k', '128k'])
         const srcOverride = (cfg['subsonic.quality.sources'] as any)?.[src]
@@ -6023,15 +6017,20 @@ class SubsonicHandler {
         requestedQuality: string,
         maxBitrate: number,
         username: string,
-    ): Promise<{ url: string, quality: string, selected?: string }> {
+        cachedQuality?: string,
+    ): Promise<{ url: string, quality: string, selected?: string, downloadSource?: string }> {
         // [修复] In-flight 去重：同一首歌的并发解析请求共享同一个 Promise，
         // 解决音流客户端预加载多首歌时日志里大量重复 [自定义源] 的问题。
-        const inflightKey = `${source}_${songmid}_${maxBitrate}_${username}`
+        const cfg = global.lx.config
+        const inflightKey = JSON.stringify([source, songmid, requestedQuality, maxBitrate, username, cachedQuality, musicInfo.interval,
+            cfg['subsonic.source.priority'], cfg['subsonic.source.crossPlatform'], cfg['subsonic.source.autoSwitchCustom'],
+            cfg['subsonic.quality.enabled'], cfg['subsonic.quality.priority'], cfg['subsonic.quality.sources']])
         const existing = this.resolveStreamInFlight.get(inflightKey)
         if (existing) return existing
-        const promise = this._resolveStreamUrl(source, songmid, id, musicInfo, requestedQuality, maxBitrate, username)
+        const promise = this._resolveStreamUrl(source, songmid, id, musicInfo, requestedQuality, maxBitrate, username, cachedQuality)
         this.resolveStreamInFlight.set(inflightKey, promise)
-        promise.finally(() => this.resolveStreamInFlight.delete(inflightKey))
+        const clear = () => this.resolveStreamInFlight.delete(inflightKey)
+        promise.then(clear, clear)
         return promise
     }
 
@@ -6043,172 +6042,48 @@ class SubsonicHandler {
         requestedQuality: string,
         maxBitrate: number,
         username: string,
-    ): Promise<{ url: string, quality: string, selected?: string }> {
+        cachedQuality?: string,
+    ): Promise<{ url: string, quality: string, selected?: string, downloadSource?: string }> {
         const cfg = global.lx.config
+        const autoSwitchCustom = cfg['subsonic.source.autoSwitchCustom'] !== false
         // 总开关关闭 → 退化为单次解析（服务端硬策略，客户端无法 override 打开）
         if (cfg['subsonic.quality.enabled'] === false) {
-            const r = await callUserApiGetMusicUrl(source as any, musicInfo as any, requestedQuality, username)
+            const r = await callUserApiGetMusicUrl(source, musicInfo, requestedQuality, username, undefined, autoSwitchCustom)
             if (!r?.url) throw new Error('Could not resolve music URL')
             return { url: r.url, quality: r.type || requestedQuality }
         }
 
-        const asList = (v: any, fb: string[]): string[] => {
-            const arr = Array.isArray(v) ? v.map(String) : String(v || '').split(',').map((s: string) => s.trim()).filter(Boolean)
-            return arr.length ? arr : fb
-        }
-        const autoSwitchCustom = cfg['subsonic.source.autoSwitchCustom'] !== false
-
-        // 平台优选顺序：客户端所选源优先，其余按 subsonic.source.priority
-        const sourcesToTry: string[] = [source]
-        if (cfg['subsonic.source.crossPlatform'] !== false) {
-            const srcPriority: string[] = asList(cfg['subsonic.source.priority'], ['kw', 'tx', 'wy', 'mg', 'kg'])
-            for (const s of srcPriority) if (s !== source && !sourcesToTry.includes(s)) sourcesToTry.push(s)
-        }
-
-        const resolveDeadline = Date.now() + 8000 // 整个解析和探测过程最多允许 8 秒全局预算，防止客户端因累计等待而超时
-        let fallbackResult: { url: string; quality: string; selected?: string } | null = null
-
-        sourceLoop:
-        for (const trySource of sourcesToTry) {
-            // 如果已超时且有 fallback 直链，提前熔断返回 fallback
-            if (fallbackResult && Date.now() >= resolveDeadline) {
-                if (cfg['subsonic.enableDebug']) {
-                    subsonicLog.debug(`[Subsonic] resolve deadline reached; fast fallback to timeout URL: ${fallbackResult.quality} -> ${String(fallbackResult.url).slice(0, 80)}`)
-                }
-                return fallbackResult
-            }
-
-            const excludeApiSources: string[] = []
-
-            // 跨平台时按歌名+歌手搜索替身；同源直接用原 songmid
-            let candidates: { music: any }[]
-            if (trySource === source) {
-                candidates = [{ music: musicInfo }]
-            } else {
-                const name = musicInfo?.name
-                const singer = musicInfo?.singer
-                if (!name) continue
-                const query = singer ? `${name} ${singer}` : name
-                let list: any[] = []
-                try {
-                    const searchRes: any = await (musicSdk as any)[trySource]?.musicSearch?.search?.(query, 1, 5)
-                    list = searchRes?.list || []
-                } catch (e: any) {
-                    if (cfg['subsonic.enableDebug']) subsonicLog.debug(`[Subsonic] quality-select crossPlatform ${source}->${trySource} search failed: ${e?.message || e}`)
-                    continue
-                }
-                if (list.length === 0) continue
-                // 没有任何一条通过歌名/歌手校验时不得回退 list[0]，
-                // 否则会用不相干歌曲的 songmid 去解析播放地址，导致用户听到完全不同的歌。
-                const match = list.find((it: any) => this.matchSongAcrossSources(it, musicInfo))
-                if (!match) continue
-                const tSongmid = String(match?.songmid || match?.id || '')
-                if (!tSongmid) continue
-                candidates = [{
-                    music: {
-                        source: trySource,
-                        songmid: tSongmid,
-                        id: `${trySource}_${tSongmid}`,
-                        name: match.name,
-                        singer: match.singer,
-                        meta: { ...(match.meta || {}), songId: tSongmid },
-                    },
-                }]
-            }
-
-            const order = this.getQualityPriorityOrder(trySource, maxBitrate)
-            for (const cand of candidates) {
-                for (const q of order) {
-                    if (fallbackResult && Date.now() >= resolveDeadline) {
-                        break sourceLoop
-                    }
-                    // 仅对明确失效的播放链接重新取链一次；取链异常由底层重试，探测超时保留回退。
-                    let attempt = 0
-                    const maxAttempts = 2
-                    resolveCandidate:
-                    while (attempt < maxAttempts) {
-                        attempt++
-                        try {
-                            const r = await callUserApiGetMusicUrl(
-                                trySource as any, cand.music as any, q, username,
-                                undefined, autoSwitchCustom,
-                                excludeApiSources.length ? excludeApiSources : undefined,
-                            )
-                            if (r?.url) {
-                                const remainingBudget = Math.max(600, resolveDeadline - Date.now())
-                                const probeTimeout = Math.min(2500, remainingBudget)
-
-                                // 探测音频 URL 是否真实可读，避免返回 401 签名错误或 404 文件不存在的虚假链接
-                                const probeResult = await probeAudioUrl(r.url, probeTimeout)
-                                const selected = trySource === source
-                                    ? (q !== requestedQuality ? `quality:${source}/${q}` : undefined)
-                                    : `source:${source}->${trySource}/${q}`
-
-                                if (probeResult === 'ok') {
-                                    return { url: r.url, quality: r.type || q, selected }
-                                } else if (probeResult === 'timeout') {
-                                    // 区分探测超时与明确失效（401/404）：超时保留为候选回退，避免上游延迟导致整首歌误报错误
-                                    if (!fallbackResult) {
-                                        fallbackResult = { url: r.url, quality: r.type || q, selected }
-                                    }
-                                    if (cfg['subsonic.enableDebug']) {
-                                        subsonicLog.debug(`[Subsonic] candidate URL probe timeout (saved as fallback): ${trySource} ${q} -> ${String(r.url).slice(0, 80)}`)
-                                    }
-                                    // 若时间预算已耗尽，不再继续串行探测其他源，直接返回该 fallback
-                                    if (Date.now() >= resolveDeadline) {
-                                        break sourceLoop
-                                    }
-                                    break resolveCandidate
-                                } else {
-                                    if (cfg['subsonic.enableDebug']) {
-                                        subsonicLog.debug(`[Subsonic] candidate URL unreachable (probe invalid): ${trySource} ${q} -> ${String(r.url).slice(0, 80)}`)
-                                    }
-                                    // 明确失效（401/404）：仅在预算充足时退避重试一次，避免越过 resolveDeadline 还空等
-                                    if (attempt < maxAttempts && Date.now() + 200 < resolveDeadline) {
-                                        await new Promise((res) => setTimeout(res, 200))
-                                        continue resolveCandidate
-                                    }
-                                }
-                            }
-                        } catch (err: any) {
-                            // 底层已执行单源重试/多源轮询，异常不再重复整轮调用。
-                            // 收集本次失败过的自定义源，避免后续音质/平台重复试死源
-                            const atts = err?.attempts
-                            if (Array.isArray(atts)) {
-                                for (const a of atts) {
-                                    if (a?.sourceId && !excludeApiSources.includes(a.sourceId)) excludeApiSources.push(a.sourceId)
-                                    if (a?.name && !excludeApiSources.includes(a.name)) excludeApiSources.push(a.name)
-                                }
-                            }
-                        }
-                        break resolveCandidate
-                    }
-                }
-            }
-        }
-
-        // 所有候选均未能通过即时 probe 探测，但存在超时的备选直链时，回退使用该直链供客户端尝试播放
-        if (fallbackResult) {
-            if (cfg['subsonic.enableDebug']) {
-                subsonicLog.debug(`[Subsonic] all candidates finished; returning timeout fallback URL: ${fallbackResult.quality} -> ${String(fallbackResult.url).slice(0, 80)}`)
-            }
-            return fallbackResult
-        }
-
-        throw new Error('Could not resolve music URL (all quality/source candidates failed)')
+        const order = this.getQualityPriorityOrder(source, maxBitrate)
+        const ceiling = DOWNLOAD_QUALITY_PRIORITY.indexOf(requestedQuality)
+        const qualities = order.filter(q => DOWNLOAD_QUALITY_PRIORITY.indexOf(q) >= ceiling)
+        const fallbackIndex = cachedQuality ? qualities.indexOf(cachedQuality) : -1
+        const priority = String(cfg['subsonic.source.priority'] || 'kw,tx,wy,mg,kg').split(',').map(s => s.trim())
+        const budget = 8000
+        const pending = require('../music/resolveTrack').resolveTrack({ ...musicInfo, source, songmid, id }, requestedQuality, username, {
+            signal: cachedQuality ? AbortSignal.timeout(budget) : undefined,
+            qualities: fallbackIndex < 0 ? qualities : qualities.slice(0, fallbackIndex),
+            autoSwitchCustom,
+            sourceFallbackMode: cfg['subsonic.source.crossPlatform'] === false ? 'original_only' : 'preferred_order',
+            preferredFallbackSources: priority,
+            accept: (track: any, q: string) => {
+                const entries = this.trackQualities(track)
+                const allowed = this.getQualityPriorityOrder(track.source, maxBitrate)
+                return allowed.includes(q) && (this.hasTrackQuality(entries, q) || !allowed.some(tier => this.hasTrackQuality(entries, tier)))
+            },
+            verify: async (url: string, track: any) => recording.durationSeconds(track.interval) > 15 || await probeAudioUrl(url, 2500) !== 'invalid'
+        })
+        const result = await (cachedQuality ? withTimeout(pending, budget) : pending)
+        return { url: result.url, quality: result.quality, downloadSource: result.downloadSource,
+            selected: result.songInfo.source !== source ? `source:${source}->${result.songInfo.source}/${result.quality}` : undefined }
     }
 
-    /** 跨平台重锚时判断搜索结果是否匹配原曲：歌名归一化相等/包含 + 歌手部分匹配 */
     private matchSongAcrossSources(it: any, musicInfo: any): boolean {
-        const norm = (s: string) => String(s || '').toLowerCase().replace(/[\s\-_()（）【】\[\]、，,。.]/g, '')
-        const n1 = norm(it?.name)
-        const n2 = norm(musicInfo?.name)
-        if (!n1 || !n2) return false
-        if (n1 !== n2 && !n1.includes(n2) && !n2.includes(n1)) return false
-        const s1 = norm(it?.singer)
-        const s2 = norm(musicInfo?.singer)
-        if (s1 && s2 && !s1.includes(s2) && !s2.includes(s1)) return false
-        return true
+        return recording.sameSong(it, musicInfo)
+    }
+
+    private selectSongCache(username: string, id: string, source: string, songmid: string, music: any, probe: { qualities: string[] }) {
+        const song = { source, songmid, id, name: music?.name, singer: music?.singer, interval: music?.interval, albumName: music?.albumName || music?.meta?.albumName, subtitle: music?.subtitle }
+        return selectRecording(song, probe.qualities, username, global.lx.config['subsonic.source.crossPlatform'] !== false)
     }
 
     /**
@@ -6321,14 +6196,11 @@ class SubsonicHandler {
         if (!source || !songmid) return this.sendError(res, 0, 'Could not resolve media', format)
 
         if (global.lx.config['subsonic.playCacheFirst'] !== false) {
-            const probe = this.getCacheProbeOrder('flac', 0, undefined, true)
-            for (const q of probe.qualities) {
-                const c = checkCache({ source, songmid, id: mediaId, quality: q, exactQuality: true }, username, false)
-                if (c.exists && c.path) {
-                    subsonicLog.debug(`[Subsonic] getTranscodeStream hit local cache for ${mediaId} (${c.quality || q}): ${c.filename} (${c.folder})`)
-                    await this.transcodeStream(req, res, c.path, bitrate, format, offset, targetFormat)
-                    return
-                }
+            const probe = this.getCacheProbeOrder('flac', 0, undefined, true, source)
+            const c = await this.selectSongCache(username, mediaId, source, songmid, musicInfo, probe)
+            if (c?.path) {
+                await this.transcodeStream(req, res, c.path, bitrate, format, offset, targetFormat)
+                return
             }
         }
 
@@ -6351,6 +6223,7 @@ class SubsonicHandler {
         params: URLSearchParams,
         format: string,
         method: string = 'stream',
+        linkedTrack?: LocalTrack,
     ) {
         const id = params.get('id')
         if (!id) return this.sendError(res, 10, 'Required parameter is missing: id', format)
@@ -6383,18 +6256,18 @@ class SubsonicHandler {
         }
 
         try {
-            const maxBitrate = parseInt(params.get('maxBitrate') || params.get('maxBitRate') || '0')
+            const maxBitrate = Math.max(0, parseInt(params.get('maxBitrate') || params.get('maxBitRate') || '0', 10) || 0)
+            const requestedFormat = this.getRequestedAudioFormat(params)
+            const wantsLossless = !maxBitrate && (!requestedFormat || requestedFormat === 'flac')
             // [transcodeOffset] 客户端要求从第 N 秒开始（单位：秒）。
             // 仅在服务端转码链路上生效；直接 302 到音源直链时无法携带偏移（客户端自行 seek）。
             const timeOffsetSec = Math.max(0, Math.floor(Number(params.get('timeOffset') || 0)) || 0)
             let quality = '128k'
             // maxBitrate 是硬上限：允许降低码率、绝不超客户端声明。
             // 0 = 无上限(请求最高无损 flac)；>=320 仍按"最高 320k 封顶"处理，不再透传无损 flac。
-            if (maxBitrate === 0) {
-                quality = 'flac' // 无上限，请求最高音质
-            } else if (maxBitrate > 128) {
-                quality = '320k'
-            }
+            if (wantsLossless) quality = 'flac'
+            else if (!maxBitrate || maxBitrate >= 320) quality = '320k'
+            else if (maxBitrate >= 192) quality = '192k'
 
             // [新增] 处理电台流: 随机取一首歌播放
             if (id.startsWith('radio_tx_')) {
@@ -6520,46 +6393,50 @@ class SubsonicHandler {
                 try { onExplicitDownload(username, [String(id).replace(/^(al-|ar-|tr-|sg-|mg-)/, '')]) } catch { /* ignore */ }
             }
 
-            // 本地缓存优先播放：受 subsonic.playCacheFirst 开关控制(默认开启)。
-            // 按确定性规则探测缓存(精确优先 + cap 内降序, 见 getCacheProbeOrder)，命中即直接回传本地文件；
-            // 播放与下载共用此逻辑，仅在投递层做附件头区分，不针对 download 做特殊降级。
-            if (global.lx.config['subsonic.playCacheFirst'] !== false) {
-                const probe = this.getCacheProbeOrder(
-                    quality,
-                    maxBitrate,
-                    this.getRequestedAudioFormat(params),
-                    Boolean(global.lx.config['subsonic.transcode.enabled']),
-                )
-                for (const q of probe.qualities) {
-                    const c = checkCache({ source, songmid, id, quality: q, exactQuality: true }, username, false)
-                    if (c.exists && c.filename) {
-                        subsonicLog.debug(`[Subsonic] ${method} hit local cache for ${id} (${c.quality || q}): ${c.filename} (${c.folder})`)
-                        // 命中缓存但客户端音频格式/码率上限/断点位置需要转码 → 走服务端转码（需 subsonic.transcode.enabled 开启）
-                        const needTranscode = this.shouldTranscodeFormat(params, c.filename) ||
-                            this.isQualityOverCap(c.quality || q, maxBitrate) ||
-                            timeOffsetSec > 0
-                        if (needTranscode && global.lx.config['subsonic.transcode.enabled']) {
-                            const tcBitrate = maxBitrate === 0 ? 320 : maxBitrate
-                            await this.transcodeStream(req, res, c.path || c.filename, tcBitrate, format, timeOffsetSec, this.getRequestedAudioFormat(params))
-                            return
-                        }
-                        if (c.folder === 'custom') {
-                            return serveCustomFile(req, res, c.filename, username)
-                        }
-                        return serveCacheFile(req, res, c.filename, username, c.folder === 'music' ? 'music' : 'cache')
-                    }
-                }
-            }
-
-            // [修复] 像 star 一样：先用 findMusicById 查本地/缓存，查不到再在线回源补全真实元数据
-            // （否则仅用 Subsonic 的不完整信息会导致缓存文件名为 Unknown - Unknown - ...）
             let musicInfo: any
-            try {
-                const hit = await this.resolveSongMeta(username, id)
-                musicInfo = hit?.music || null
-            } catch (e) {
-                this.logSourceError('resolveSongMeta', `stream ${id}`, e)
-                musicInfo = null
+            const cacheFirst = global.lx.config['subsonic.playCacheFirst'] !== false
+            const probe = this.getCacheProbeOrder(quality, maxBitrate, requestedFormat, Boolean(global.lx.config['subsonic.transcode.enabled']), source)
+            const rank = (q: string) => probe.qualities.indexOf(q)
+            const preferred = probe.qualities[0] || quality
+            let cached: { folder: string, quality: string, filename: string, path?: string | null } | null = null
+            if (cacheFirst) {
+                musicInfo = (await this.findMusicById(username, id).catch(() => null))?.music
+                if (linkedTrack && !musicInfo)
+                    musicInfo = { source, songmid, id, name: linkedTrack.title, singer: linkedTrack.artist, interval: String(linkedTrack.duration) }
+                cached = await this.selectSongCache(username, id, source, songmid, musicInfo, probe)
+            }
+            if (!cached && !musicInfo) {
+                try {
+                    musicInfo = (await this.resolveSongMeta(username, id))?.music
+                } catch (e) {
+                    this.logSourceError('resolveSongMeta', 'stream ' + id, e)
+                }
+                if (cacheFirst && musicInfo)
+                    cached = await this.selectSongCache(username, id, source, songmid, musicInfo, probe)
+            }
+            if (!cached && linkedTrack)
+                cached = { folder: 'local', quality: '128k', filename: linkedTrack.filename, path: localFile(linkedTrack) }
+            let fallback: (() => Promise<unknown>) | undefined
+            let fallbackQuality: string | undefined
+            if (cached) {
+                const serve = async () => {
+                    if (method === 'stream' && !downloadLike)
+                        require('../music/audioPolicy').upgradeOnPlay(req, res, username, musicInfo, preferred, cached.quality)
+                    const convert = (requestedFormat !== 'flac' && this.shouldTranscodeFormat(params, cached.filename)) ||
+                        this.isQualityOverCap(cached.quality, maxBitrate) || timeOffsetSec > 0
+                    if (convert && cached.path && global.lx.config['subsonic.transcode.enabled']) {
+                        const target = requestedFormat === 'flac' && (cached.quality !== 'flac' || maxBitrate) ? 'mp3' : requestedFormat
+                        return this.transcodeStream(req, res, cached.path, maxBitrate || 320, format, timeOffsetSec, target)
+                    }
+                    if (cached.folder === 'local' && linkedTrack)
+                        return serveLocalTrack(req, res, linkedTrack, false)
+                    if (cached.folder === 'custom')
+                        return serveCustomFile(req, res, cached.filename, username)
+                    return serveCacheFile(req, res, cached.filename, username, cached.folder === 'music' ? 'music' : 'cache')
+                }
+                if (cached.quality === preferred) return await serve()
+                fallbackQuality = cached.quality
+                fallback = serve
             }
             if (!musicInfo) {
                 musicInfo = { source, songmid, id, meta: { songId: songmid } }
@@ -6574,12 +6451,7 @@ class SubsonicHandler {
             if ((method === 'stream' || method === 'download') && global.lx.config['subsonic.playCacheFirst'] !== false && openlistPlaybackEnabled) {
               let openlistHit: Awaited<ReturnType<typeof resolveOpenlistCacheEntry>> = null
               const playbackSignal = AbortSignal.timeout(4000)
-              const cloudQualities = this.getCacheProbeOrder(
-                quality,
-                maxBitrate,
-                this.getRequestedAudioFormat(params),
-                Boolean(global.lx.config['subsonic.transcode.enabled']),
-              ).qualities
+                const cloudQualities = probe.qualities.filter(q => !fallbackQuality || rank(q) < rank(fallbackQuality))
               for (const q of cloudQualities) {
                 for (const folder of ['cache', 'music'] as const) {
                   const openlistBase = getFileName(musicInfo, q, folder === 'music', username)
@@ -6588,13 +6460,16 @@ class SubsonicHandler {
                     : ''
                   const openlistTarget = openlistSubPath ? `${openlistSubPath}/${openlistBase}` : openlistBase
                   openlistHit = await resolveOpenlistCacheEntry(username, folder, openlistTarget, { id: musicInfo.id || id, source, quality: q }, playbackSignal)
+                        if (openlistHit && !await require('../music/audioPolicy').usableCloudTrack(openlistHit.url,
+                            recording.durationSeconds(musicInfo.interval), q, musicInfo)) openlistHit = null
                   if (openlistHit) break
                 }
                 if (openlistHit) break
               }
               if (openlistHit) {
+                    const serveCloud = async () => {
                 const directUrl = openlistHit.url
-                const needTranscode = this.shouldTranscodeFormat(params, openlistHit.filename) || this.isQualityOverCap(openlistHit.quality, maxBitrate) || timeOffsetSec > 0
+                    const needTranscode = (requestedFormat !== 'flac' && this.shouldTranscodeFormat(params, openlistHit.filename)) || this.isQualityOverCap(openlistHit.quality, maxBitrate) || timeOffsetSec > 0
                 if (needTranscode && global.lx.config['subsonic.transcode.enabled']) {
                   await this.transcodeStream(req, res, directUrl, maxBitrate || 320, format, timeOffsetSec, this.getRequestedAudioFormat(params))
                   return
@@ -6680,6 +6555,18 @@ class SubsonicHandler {
                   safeRedirect(res, directUrl)
                   return
                 }
+                    }
+                    if (openlistHit.quality === preferred) {
+                        await serveCloud()
+                        if (res.headersSent || res.destroyed || res.writableEnded) return
+                    } else {
+                        fallbackQuality = openlistHit.quality
+                        fallback = async () => {
+                            await serveCloud()
+                            if (!res.headersSent && !res.destroyed && !res.writableEnded)
+                                this.sendError(res, 0, 'Cloud playback failed', format, 502)
+                        }
+                    }
               }
             }
 
@@ -6719,7 +6606,7 @@ class SubsonicHandler {
                 try {
                     const title = musicInfo.name || params.get('title') || params.get('name') || songmid
                     const searchRes = await musicSdk.kg.musicSearch.search(title, 1, 5)
-                    const match = searchRes?.list?.find((item: any) => String(item.songmid || item.id || item.Audioid) === songmid) || searchRes?.list?.[0]
+                    const match = searchRes?.list?.find((item: any) => String(item.songmid || item.id || item.Audioid) === songmid) || searchRes?.list?.find((item: any) => recording.sameSong(item, musicInfo))
                     if (match) {
                         hash = match.hash || match.meta?.hash || match.types?.[0]?.hash || ''
                     }
@@ -6748,20 +6635,22 @@ class SubsonicHandler {
             // 统一由 subsonic.transcode.enabled 总开关控制(已合并原 onQualityMiss 冗余开关)。
             const wantTranscode = !!transcodeEnabled && maxBitrate > 0
 
-            let result: { url: string, quality: string, selected?: string } | null = null
+            let result: { url: string, quality: string, selected?: string, downloadSource?: string } | null = null
             let needTranscode = false
             try {
-                result = await this.resolveStreamUrl(source, songmid, id, musicInfo, quality, maxBitrate, username)
+                result = await this.resolveStreamUrl(source, songmid, id, musicInfo, quality, maxBitrate, username, fallbackQuality)
+                if (fallback && fallbackQuality && (!result?.url || rank(result.quality) < 0 || rank(result.quality) >= rank(fallbackQuality))) return fallback()
                 // 严格硬上限下解析结果不应超 maxBitrate;若仍超(极端边缘)且开启转码,则转码兜底
                 if (wantTranscode && this.isQualityOverCap(result.quality, maxBitrate)) {
                     needTranscode = true
                 }
                 // 格式优先满足：客户端要求 format 而源站容器不符 → 转码(需开启转码)
-                if (reqFmt && transcodeEnabled) {
+                if (reqFmt && reqFmt !== 'flac' && transcodeEnabled) {
                     const srcContainer = this.getSourceContainer(result.url, result.quality)
                     if (srcContainer !== reqFmt) needTranscode = true
                 }
             } catch (e: any) {
+                if (fallback) return await fallback()
                 // 所有候选失败(hard 模式无低音质 / 音源无此曲):尝试取最高可用音质转码兜底
                 if (wantTranscode) {
                     const hi = await this.resolveHighestQuality(source, songmid, id, musicInfo, username)
@@ -6807,11 +6696,8 @@ class SubsonicHandler {
                     } catch { /* URL 解析失败则跳过 */ }
                 }
 
-                // [修复] 播放/下载时触发服务器缓存保存：
-                // - 缓存键统一用「请求音质」(quality) 而非「回源实际音质」(result.quality)。
-                //   回源可能把 320k 降级成 192k；若按 result.quality 落盘，本地探测候选(由全局
-                //   subsonic.quality.priority 与请求音质组成)永远不含该实际音质，后续播放无法命中缓存。
-                //   改用请求音质作缓存键后，它天然落在探测候选内，「下载即缓存」才真正成立。
+                if (DOWNLOAD_QUALITY_PRIORITY.includes(result.quality))
+                    quality = result.quality
                 // - 下载(download)与 cacheOnPlay 相互独立；是否保存到服务器由 subsonic.saveDownload 控制，
                 //   关闭时仍把音频投递给客户端，但既不落 music、也不退回播放预缓存（避免「关了还写 cache」）。
                 // - 落盘的下载与可取消的「播放预缓存」分开管理：播放预缓存进 subsonicActiveTasks
@@ -6824,7 +6710,7 @@ class SubsonicHandler {
                         // 独立任务，强制落盘；不设 abort 槽位，确保批量连续下载每首都能完整写入
                         void downloadAndCache(musicInfo, result.url, quality, username, undefined, true, true, true, {
                             requestedSource: source,
-                            downloadSource: source,
+                            downloadSource: result.downloadSource || source,
                             sourceName: source,
                             // 用户显式下载视为明确留档：开启 openlist.onlyPlayed 时不受播放记录限制
                             explicitDownload: true,
@@ -6851,7 +6737,7 @@ class SubsonicHandler {
 
                     void downloadAndCache(musicInfo, result.url, quality, username, controller.signal, false, true, true, {
                         requestedSource: source,
-                        downloadSource: source,
+                        downloadSource: result.downloadSource || source,
                         sourceName: source,
                     }).then(() => {
                         subsonicLog.debug(`[Subsonic] cacheOnPlay: cache task done for ${musicInfo.id} (${quality})`)
@@ -6868,7 +6754,7 @@ class SubsonicHandler {
                 // 转码兜底:音质超限 或 格式不符 时,服务端拉源 -> ffmpeg 转码(降码率/换容器) -> 流式发给客户端
                 if (needTranscode) {
                     const tcBitrate = maxBitrate === 0 ? 320 : maxBitrate
-                    await this.transcodeStream(req, res, result.url, tcBitrate, format, timeOffsetSec, reqFmt || undefined)
+                    await this.transcodeStream(req, res, result.url, tcBitrate, format, timeOffsetSec, reqFmt === 'flac' && maxBitrate ? 'mp3' : reqFmt || undefined)
                     return
                 }
                 safeRedirect(res, result.url)
@@ -6891,81 +6777,16 @@ class SubsonicHandler {
         return b > maxBitrate
     }
 
-    /**
-     * 计算缓存探测的音质尝试顺序(仅 Subsonic 播放缓存用,与回源选音质 getQualityPriorityOrder 解耦)。
-     * 确定性规则(不再用 cache.fallback 枚举):
-     *  - cap = maxBitrate===0 ? Infinity : maxBitrate(严格硬上限, 绝不超客户端声明)
-     *  - 候选 = 优先级列表中 KBPS ≤ cap 的音质, 按码率降序(更大码率优先)
-     *  - 客户端请求的精确音质若落在 cap 内, 提到最前(精确优先, 满足则不凑其他码率)
-     */
-    private getCacheProbeOrder(
-        requestedQuality: string,
-        maxBitrate: number,
-        requestedFormat = '',
-        includeOverCap = false,
-    ): { qualities: string[] } {
-        const cfg = global.lx.config
-        const KBPS: Record<string, number> = {
-            master: 9999,
-            hires: 9999,
-            flac24bit: 9999,
-            flac: 9999,
-            atmos: 9999,
-            atmos_plus: 9999,
-            '320k': 320,
-            '192k': 192,
-            '128k': 128,
+    private getCacheProbeOrder(requestedQuality: string, maxBitrate: number, requestedFormat = '', includeOverCap = false, source: string) {
+        const order = this.getQualityPriorityOrder(source, 0)
+        const within = order.filter(q => !this.isQualityOverCap(q, maxBitrate))
+        const extras = includeOverCap ? order.filter(q => this.isQualityOverCap(q, maxBitrate)) : []
+        if (requestedFormat) {
+            const prefer = (q: string) => q === requestedQuality ? 0 : (q === 'flac' ? 'flac' : 'mp3') === requestedFormat ? 1 : 2
+            within.sort((a, b) => prefer(a) - prefer(b))
+            extras.sort((a, b) => prefer(a) - prefer(b))
         }
-        const kbpsOf = (q: string): number => {
-            const k = String(q).toLowerCase()
-            if (k in KBPS) return KBPS[k]
-            return /flac|master|hires|atmos/i.test(k) ? 9999 : (parseInt(k, 10) || 128)
-        }
-        const containerOf = (q: string): string => {
-            const k = String(q).toLowerCase()
-            if (k === 'atmos' || k === 'atmos_plus') return 'mp4'
-            return /flac|master|hires/i.test(k) ? 'flac' : 'mp3'
-        }
-        const pri = String(cfg['subsonic.quality.priority'] || 'flac,320k,128k').split(',').map(s => s.trim()).filter(Boolean)
-        const cap = maxBitrate === 0 ? Infinity : maxBitrate
-        const inCap = (q: string) => kbpsOf(q) <= cap
-        // 候选: 优先级列表中 ≤ cap 的音质, 按码率降序(更大优先)
-        const ordered = pri.filter(inCap)
-        ordered.sort((a, b) => kbpsOf(b) - kbpsOf(a))
-        // 精确优先: 请求的精确音质若落在 cap 内, 提到最前(即使不在优先级列表也探测一次)
-        const req = String(requestedQuality).toLowerCase()
-        if (kbpsOf(req) <= cap) {
-            const i = ordered.findIndex(q => q.toLowerCase() === req)
-            if (i > 0) ordered.unshift(ordered.splice(i, 1)[0])
-            else if (i === -1) ordered.unshift(req)
-        }
-        // 开启服务端转码时，追加超出 cap 的高音质候选作为兜底（用于降码率/换容器转码）
-        if (includeOverCap) {
-            const extras = [...pri]
-            if (!extras.some(q => q.toLowerCase() === 'flac')) extras.unshift('flac')
-            extras.sort((a, b) => kbpsOf(b) - kbpsOf(a))
-            for (const q of extras) {
-                if (!ordered.some(item => item.toLowerCase() === q.toLowerCase())) ordered.push(q)
-            }
-        }
-        // [clientFormatFirst] 客户端显式声明 format 时，对完整候选列表重排：
-        //   1) cap(maxBitrate) 内的候选优先，超出上限的兜底候选靠后；
-        //   2) 容器匹配的候选优先（请求 mp3 优先 mp3 副本，flac 副本排最后）；
-        //   3) 同组内按码率降序。
-        // 客户端未声明 format 时保持原顺序，由 quality.priority 主导。
-        const reqFmt = String(requestedFormat || '').toLowerCase()
-        if (reqFmt) {
-            ordered.sort((a, b) => {
-                const capA = kbpsOf(a) <= cap ? 0 : 1
-                const capB = kbpsOf(b) <= cap ? 0 : 1
-                if (capA !== capB) return capA - capB
-                const contA = containerOf(a) === reqFmt ? 0 : 1
-                const contB = containerOf(b) === reqFmt ? 0 : 1
-                if (contA !== contB) return contA - contB
-                return kbpsOf(b) - kbpsOf(a)
-            })
-        }
-        return { qualities: ordered }
+        return { qualities: [...within, ...extras] }
     }
 
     /** 客户端请求的音频格式(Subsonic format 参数);raw/native/空=不转码 */
@@ -7029,40 +6850,42 @@ class SubsonicHandler {
         formatOverride?: string,
     ): Promise<void> {
         const cfg = global.lx.config
-        const targetFormat = String(formatOverride || cfg['subsonic.transcode.format'] || 'mp3').toLowerCase()
+        const target = String(formatOverride || cfg['subsonic.transcode.format'] || 'mp3').toLowerCase()
+        const targetFormat = ['mp3', 'opus', 'aac', 'flac', 'ogg'].includes(target) ? target : 'mp3'
+        const local = path.isAbsolute(url)
         const maxConcurrent = Math.max(1, Number(cfg['subsonic.transcode.maxConcurrent'] ?? 2) || 2)
 
-        // ffmpeg 可用性检测:缺失则降级 302 直链,避免播放失败
         let ok = false
         try { ok = await probeFfmpeg() } catch { ok = false }
         if (!ok) {
-            subsonicLog.warn(`[Subsonic] transcode enabled but ffmpeg unavailable, fallback 302 -> ${String(url).slice(0, 60)}`)
-            safeRedirect(res, url)
+            res.writeHead(503)
+            res.end('Audio conversion unavailable')
             return
         }
 
-        if (req.destroyed || res.destroyed || res.writableEnded) return
+        if (req.aborted || res.destroyed || res.writableEnded) return
 
         const sem = getTranscodeSemaphore(maxConcurrent)
         await sem.acquire()
-        if (req.destroyed || res.destroyed || res.writableEnded) {
+        if (req.aborted || res.destroyed || res.writableEnded) {
             sem.release()
             return
         }
-        subsonicLog.info(`[Subsonic] transcode start: target=${maxBitrate}k format=${targetFormat} url=${String(url).slice(0, 60)}`)
 
         // [transcodeOffset] 从指定秒数开始转码（-ss 放在 -i 前做快速定位），用于客户端在转码流里跳转
         // [transcodeCoverArt] -vn 丢弃内嵌封面图等视频流：带封面的 flac/mp3 在受限带宽的网盘直链上，
         // 探测阶段会被封面图拖住 6~15 秒才吐出第一个音频包（实测封面版 mp3 15.05s、flac 6.60s）。
         // 只取音频流后首包降到 0.4~1.3 秒，且输出本就是纯音频，不影响音质。
         const args = [
+            '-nostdin', '-loglevel', 'error', '-threads', '1',
+            ...(local ? ['-protocol_whitelist', 'file,pipe', '-format_whitelist', 'flac,mp3,ogg,wav,mov,mp4,m4a,3gp,3g2,mj2,aac,ape'] : []),
             ...(timeOffsetSec > 0 ? ['-ss', String(timeOffsetSec)] : []),
-            '-i', url, '-vn', '-b:a', `${maxBitrate}k`, '-ar', '48000', '-f', targetFormat, '-',
+            '-i', url, '-map', '0:a:0', '-vn', '-map_metadata', '-1', '-b:a', `${maxBitrate}k`, '-ar', '48000', '-f', targetFormat, '-',
         ]
         const proc = spawn(getFfmpegPath(), args, { stdio: ['ignore', 'pipe', 'pipe'] })
         const contentType = targetFormat === 'mp3' ? 'audio/mpeg'
             : targetFormat === 'opus' ? 'audio/ogg'
-                : targetFormat === 'aac' ? 'audio/aac'
+                : targetFormat === 'flac' ? 'audio/flac' : targetFormat === 'aac' ? 'audio/aac'
                     : 'application/octet-stream'
 
         res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-cache' })
@@ -7078,11 +6901,11 @@ class SubsonicHandler {
         proc.stdout.pipe(res)
         proc.on('error', () => {
             cleanup()
-            subsonicLog.error(`[Subsonic] transcode ffmpeg error (url=${String(url).slice(0, 60)})`)
+            res.destroy()
         })
         proc.on('close', () => cleanup())
         // 客户端断开:中止转码,释放并发额度
-        req.on('close', () => cleanup())
+        res.on('close', cleanup)
         if (cfg['subsonic.enableDebug']) {
             proc.stderr.on('data', (d: Buffer) => subsonicLog.debug(`[Subsonic][ffmpeg] ${d.toString().slice(0, 200)}`))
         } else {
@@ -7770,7 +7593,6 @@ class SubsonicHandler {
      */
     private async handleGetIndexes(res: http.ServerResponse, username: string, format: string) {
         const directory: any[] = await this.buildArtistDirectory(username)
-        directory.push(...localArtists(await getLocalTracks(username)).map(a => ({ ...a, albumKeys: { size: a.albumCount } })))
         // 与 getArtists 使用同一套索引分组（中文按拼音首字母），保持一致
         const buckets = new Map<string, any[]>()
         for (const a of directory) {
@@ -7873,11 +7695,12 @@ class SubsonicHandler {
             playCount: s.count,
         }))
 
-        list.sort(type === 'frequent'
+        const merged = catalog.albums(list, this.parseDuration)
+        merged.sort(type === 'frequent'
             ? (a, b) => (b.playCount - a.playCount) || (Date.parse(b.created) - Date.parse(a.created))
             : (a, b) => Date.parse(b.created) - Date.parse(a.created))
 
-        return list.slice(0, limit)
+        return merged.slice(0, limit)
     }
 
     private async handleGetTopSongs(

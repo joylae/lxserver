@@ -83,8 +83,9 @@ function hasEqualOrBetter(username: string, song: { source: string; id: string }
       const item = index.get(`${song.id}_${tier}`)
       if (!item || item.source !== song.source || item.audioContainer === 'encrypted') continue
       try {
-        const file = fs.lstatSync(resolveContainedPath(directory, item.filename))
-        if (file.isFile() && file.size > 0 && (!item.size || item.size === file.size)) return true
+        const path = resolveContainedPath(directory, item.filename)
+        const file = fs.lstatSync(path)
+        if (file.isFile() && file.size > 0 && (!item.size || item.size === file.size) && require('./audioPolicy').validFile(path, song, file)) return true
       } catch { /* Missing or unreadable copies are not playable. */ }
     }
   }
@@ -145,9 +146,13 @@ export async function publishReadThrough(
     if (!inspected) return false
     const { isFlac, ext, parsed } = inspected
     const quality = isFlac ? parsed.quality : (parsed.bitrate >= 320 ? '320k' : parsed.bitrate >= 192 ? '192k' : '128k')
-    if (Math.abs(seconds - parsed.seconds) > Math.min(3, Math.max(0.6, 0.04 * seconds))) return false
+    if (!DOWNLOAD_QUALITY_PRIORITY.includes(quality))
+      return false
+    if (!require('../integrations/recording').matchingDuration(seconds, parsed.seconds) || !require('./audioPolicy').validFile(candidate, metadata)) return false
     if (process.platform !== 'win32') await handle.sync()
 
+    if (await require('./playbackCacheSelection').hasRecording(metadata, quality, username))
+      return false
     // No await from this point until both the immutable link and the index
     // commit are settled. The capture singleton serializes quota accounting.
     if (!policyAllowsPublish(username, signal) || location !== getUserCacheLocation(username) ||

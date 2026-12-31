@@ -2,14 +2,14 @@
 import { httpFetch } from '../../../request'
 import { zzcSign } from './crypto'
 
-export const signRequest = async(data) => {
+export const signRequest = async(data, hostIndex) => {
   // console.log(data)
   const sign = await zzcSign(JSON.stringify(data))
   // console.log('sign', sign)
   const hosts = ['u.y.qq.com', 'u6.y.qq.com']
   let lastRes = null
   let lastErr = null
-  for (const host of hosts) {
+  for (const host of hostIndex === undefined ? hosts : [hosts[hostIndex]]) {
     try {
       const res = await httpFetch(`https://${host}/cgi-bin/musics.fcg?sign=${sign}`, {
         method: 'post',

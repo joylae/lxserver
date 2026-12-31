@@ -2,39 +2,13 @@
 // 合并后的条目仍是一首普通歌曲（排名最靠前的那个平台的条目），其余平台的条目挂在 _alternates 上。
 (function () {
     const STATS_KEY = 'lx_source_stats';
-    // 两个平台的时长相差超过这个秒数，就当作不同版本（Live、重录等），不合并
-    const MAX_DURATION_DIFF = 3;
     // 同一档音质在不同平台上的不同叫法：24bit 无损在酷我 / 酷狗 / 咪咕只叫 flac24bit，QQ / 网易同时叫 hires
     const QUALITY_ALIASES = [['hires', 'flac24bit']];
 
-    const fold = text => String(text || '').normalize('NFKC').toLowerCase();
-    // 只去掉空白和标点，括号里的附注保留：「晴天」和「晴天 (Live)」是不同的键
-    const compact = text => fold(text).replace(/[\s·・,，.。!！?？:：;；'"‘’“”《》<>【】[\]()（）\-_/\\]/g, '');
-    // 歌手名：去掉括号里的别名（「周杰伦 (Jay Chou)」→「周杰伦」）再按分隔符拆开
-    const singerParts = text => fold(text).replace(/[（(\[【].*?[）)\]】]/g, ' ').split(/[、,，/&／|;；]+| feat\.? | ft\.? /).map(compact).filter(Boolean);
-    const seconds = interval => {
-        const parts = String(interval || '').split(':').map(Number);
-        if (parts.length < 2 || parts.some(Number.isNaN)) return 0;
-        return parts.reduce((total, part) => total * 60 + part, 0);
-    };
-
-    function singersOverlap(a, b) {
-        const left = new Set(singerParts(a)), right = new Set(singerParts(b));
-        return left.size > 0 && left.size === right.size && [...left].every(name => right.has(name));
-    }
-
-    function sameSong(a, b) {
-        const name = compact(a.name);
-        if (!name || name !== compact(b.name)) return false;
-        if (!singersOverlap(a.singer, b.singer)) return false;
-        const da = seconds(a.interval), db = seconds(b.interval);
-        // 两边都要有时长才比得出是不是同一版；缺时长的条目各占一行，不合并
-        return da > 0 && db > 0 && Math.abs(da - db) <= MAX_DURATION_DIFF;
-    }
+    const { sameSong, recordingSignature, matchScore } = require('../src/server/integrations/recording');
 
     const sources = song => (song ? [song, ...(song._alternates || [])] : []);
 
-    // 把 incoming 并入 list：同一首歌且该平台还没出现过的，挂到已有条目上；其余按原顺序追加。
     // 若提供 preferredSources，则同组内优先级更高的平台会成为主条目（行位置不变），其余按优先级排在 _alternates 中。
     function mergeInto(list, incoming, options = {}) {
         const result = list.slice();
@@ -47,17 +21,18 @@
         };
         const byName = new Map();
         const index = entry => {
-            const key = compact(entry.name);
+            const key = recordingSignature(entry.name, entry.singer);
             if (!byName.has(key)) byName.set(key, []);
             byName.get(key).push(entry);
         };
         result.forEach(index);
         for (const song of incoming) {
-            const key = compact(song.name);
+            const key = recordingSignature(song.name, song.singer);
             const bucket = byName.get(key) || [];
             const host = song.source ? bucket.find(entry =>
-                entry.source && sources(entry).every(member => member.source !== song.source && sameSong(member, song))) : null;
+                entry.source && sources(entry).every(member => sameSong(member, song))) : null;
             if (host) {
+                if (sources(host).some(member => member.source === song.source)) continue;
                 const candidate = song._alternates ? (() => { const s = { ...song }; delete s._alternates; return s; })() : song;
                 if (preferred && rankOf(song.source) < rankOf(host.source)) {
                     const oldAlternates = host._alternates || [];
@@ -159,6 +134,6 @@
         qualityFor(member, quality, window.QualityManager && window.QualityManager.getOwnQualities) || quality;
 
     // getSupportedPlatforms 由 app.js 提供：返回解析源支持的平台 Set，未知时返回 null
-    const api = { mergeInto, sameSong, sources, order, record, candidates, requestQuality, getSupportedPlatforms: null };
+    const api = { mergeInto, sameSong, matchScore, sources, order, record, candidates, requestQuality, getSupportedPlatforms: null };
     window.SongMerge = api;
 })();

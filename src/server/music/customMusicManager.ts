@@ -568,6 +568,7 @@ export const serveCustomFile = (req: http.IncomingMessage, res: http.ServerRespo
         return
     }
 
+    if (require('./audioPolicy').serveAtBitrate(req, res, filePath)) return
     const ext = path.extname(filePath).toLowerCase()
     const mimeTypes: Record<string, string> = {
         '.mp3': 'audio/mpeg',

@@ -94,7 +94,17 @@ export default {
   //   }
   musicSearch(str, page, limit, retryNum = 0) {
     if (retryNum > 5) return Promise.reject(new Error('搜索失败'))
-    const searchRequest = signRequest({
+    const searchRequest = this.requestSearch(str, page, limit)
+    return searchRequest.then(({ body }) => {
+      const req = body?.['music.search.SearchCgiService'] ?? body?.req
+      if (!req || body.code != this.successCode || req.code != this.successCode) {
+        return this.musicSearch(str, page, limit, ++retryNum)
+      }
+      return req.data
+    }).catch(() => this.musicSearch(str, page, limit, ++retryNum))
+  },
+  requestSearch(str, page, limit, hostIndex) {
+    return signRequest({
       comm: {
         _channelid: '0',
         _os_version: '6.2.9200-2',
@@ -124,15 +134,7 @@ export default {
           searchid: this.getSearchId(),
         },
       },
-    })
-    return searchRequest.then(({ body }) => {
-      // console.log(body)
-      const req = body?.['music.search.SearchCgiService'] ?? body?.req
-      if (!req || body.code != this.successCode || req.code != this.successCode) {
-        return this.musicSearch(str, page, limit, ++retryNum)
-      }
-      return req.data
-    }).catch(() => this.musicSearch(str, page, limit, ++retryNum))
+    }, hostIndex)
   },
   getSearchId() {
     let guid = ''

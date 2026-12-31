@@ -1,3 +1,4 @@
+import { capQuality } from '../music/downloadQuality'
 import fs from 'node:fs'
 import path from 'node:path'
 import * as fileCache from '../music/fileCache'
@@ -149,6 +150,7 @@ export interface SyncProgress {
 }
 
 export interface SyncResolvePolicy {
+  signal?: AbortSignal
   allowQualityFallback?: boolean
   sourceFallbackMode?: 'auto' | 'original_only' | 'preferred_order'
   preferredFallbackSources?: string[]
@@ -161,7 +163,7 @@ type SongResolver = (
   quality: string,
   username: string,
   policy?: SyncResolvePolicy
-) => Promise<{ url: string; quality: string; songInfo?: any }>
+) => Promise<{ url: string; quality: string; songInfo?: any; requestedSource?: string; downloadSource?: string; sourceName?: string }>
 
 // ─────────────────────────────────────────────
 // Resolver 注入（由 server.ts 在启动时设置）
@@ -285,6 +287,8 @@ export const saveUserData = (username: string, data: UserData): void => {
 
 export const getSyncDownloadData = (username: string): SyncDownloadData => {
   const data = loadUserData(username)
+  if (data.syncDownload?.preferredQuality)
+    data.syncDownload.preferredQuality = capQuality(data.syncDownload.preferredQuality)
   return data.syncDownload ?? {
     enabled: false,
     applyDirTemplate: false,
@@ -420,7 +424,7 @@ const getPreferredQuality = (username: string): string => {
     if (fs.existsSync(settingsPath)) {
       const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'))
       if (settings.preferredQuality && typeof settings.preferredQuality === 'string') {
-        return settings.preferredQuality
+        return capQuality(settings.preferredQuality)
       }
     }
   } catch { }
@@ -445,7 +449,7 @@ const withTimeout = <T>(promise: Promise<T>, timeoutMs: number, errorMsg: string
 // ─────────────────────────────────────────────
 // 核心：将单首歌曲下载到指定 subPath
 // ─────────────────────────────────────────────
-const RESOLVE_TIMEOUT_MS = 25000 // 单曲解析超时 25s
+const RESOLVE_TIMEOUT_MS = 90000
 const DOWNLOAD_TIMEOUT_MS = 120000 // 单曲下载超时 120s
 
 /** 用于标识自定义目录模式的哨兵值（非 CACHE_ROOTS 枚举） */
@@ -872,9 +876,10 @@ export const downloadSongToSubPath = async (
 ): Promise<'ok' | 'exists' | Error> => {
   if (!_resolver) return new Error('Sync download resolver not initialized')
 
+  let syncData: ReturnType<typeof getSyncDownloadData>
   try {
     touchGlobalLock()
-    const syncData = getSyncDownloadData(username)
+    syncData = getSyncDownloadData(username)
     const resolvePolicy: SyncResolvePolicy = policyOverride ?? {
       allowQualityFallback: syncData.allowQualityFallback !== false,
       sourceFallbackMode: syncData.sourceFallbackMode || 'auto',
@@ -882,15 +887,18 @@ export const downloadSongToSubPath = async (
       fallbackPriority: syncData.fallbackPriority || 'quality_first',
       strictMatch: syncData.strictMatch === true,
     }
-    const resolved = await withTimeout(
-      _resolver(songInfo, quality, username, resolvePolicy),
-      RESOLVE_TIMEOUT_MS,
-      `音源解析超时 (${RESOLVE_TIMEOUT_MS / 1000}s)`
-    )
+    const resolved = await withTimeout(_resolver(songInfo, quality, username, { ...resolvePolicy, signal }), RESOLVE_TIMEOUT_MS, `音源解析超时 (${RESOLVE_TIMEOUT_MS / 1000}s)`)
     if (signal?.aborted) return new Error('Aborted')
     if (!resolved?.url) return new Error('No download URL returned')
 
-    const finalSongInfo = resolved.songInfo || songInfo
+    return await require('../music/resolveTrack').saveRecording(resolved, signal, save)
+  }
+  catch (e) {
+    return e instanceof Error ? e : new Error(String(e))
+  }
+  async function save(resolved: Awaited<ReturnType<SongResolver>>) {
+    const finalSongInfo = { ...(resolved.songInfo || songInfo), requestedSource: resolved.requestedSource || songInfo.source,
+      downloadSource: resolved.downloadSource, sourceName: resolved.sourceName }
     const effectiveLoc = getEffectiveCacheLocation(username)
     const songId = fileCache.normalizeSongId(finalSongInfo)
     const finalQuality = resolved.quality || quality || '320k'
@@ -919,8 +927,7 @@ export const downloadSongToSubPath = async (
           item.quality === finalQuality &&
           matchesPlaylistSubPath(item.subPath, subPath) &&
           item.filename &&
-          fs.existsSync(path.join(customDir, item.filename))
-        ) {
+          require('../music/audioPolicy').validFile(path.join(customDir, item.filename), finalSongInfo)) {
           return 'exists'
         }
       }
@@ -1060,8 +1067,6 @@ export const downloadSongToSubPath = async (
     const prog = fileCache.cacheProgress.get(fileCache.getProgressKey(songKey, username))
     return prog?.status === 'exists' ? 'exists' : 'ok'
 
-  } catch (e: any) {
-    return e instanceof Error ? e : new Error(String(e))
   }
 }
 

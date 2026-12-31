@@ -1,3 +1,4 @@
+import { sameSong, recordingSignature, durationSeconds } from '../integrations/recording'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { collectCacheMediaAsync, cleanupCacheDirectory, CacheUsageGuard, cleanEmptyParentDirs } from './cacheCleanup'
 export { cleanEmptyParentDirs } from './cacheCleanup'
@@ -1241,7 +1242,7 @@ const inspectAudioFile = (filePath: string, requestedQuality?: string) => {
             bitrate,
             sampleRate: Number(tagger.sampleRate) || undefined,
             bitDepth: Number(tagger.bitDepth) || undefined,
-            duration,
+            duration, title: tagger.title, artist: tagger.artist, album: tagger.album,
             year,
             genre,
             track,
@@ -3001,19 +3002,8 @@ export const checkCache = (songInfo: any, username?: string, isLyricCheck: boole
                     if (!fileName) continue
                     const filePath = path.join(dir, fileName)
                     if (fs.existsSync(filePath)) {
-                        // [防投毒] 如果已知期望时长 > 60s，且缓存记录的时长/文件大小明显属于试听片段，忽略并清理脏缓存
-                        const expectedSec = parseDurationSeconds(songInfo.interval || songInfo.meta?.interval)
-                        if (expectedSec > 60 && !isLyricCheck) {
-                            const cachedDurSec = parseDurationSeconds(cached.interval)
-                            const isCachedTeaser = (cachedDurSec > 0 && (cachedDurSec < 60 || cachedDurSec < expectedSec * 0.5)) ||
-                                (cached.size && cached.size < 750 * 1024 && expectedSec > 120 && cached.quality === '128k')
-                            if (isCachedTeaser) {
-                                console.warn(`[文件缓存] 命中损坏的试听片段缓存 (${cached.filename})，予以忽略并剔除`)
-                                indexManager.removeByFilename(normalizedUsername, cached.filename, folder, loc)
-                                try { fs.unlinkSync(filePath) } catch { }
-                                continue
-                            }
-                        }
+                        if (!isLyricCheck && !require('./audioPolicy').validFile(filePath, songInfo.interval ? songInfo : cached))
+                            continue
                         return {
                             exists: true,
                             path: filePath,
@@ -3041,16 +3031,13 @@ export const checkCache = (songInfo: any, username?: string, isLyricCheck: boole
         }
 
         // 2. Search for Naming Collisions (Same Name + Singer + Quality, but different ID)
-        const targetName = String(songInfo.name || '').toLowerCase()
-        const targetSinger = String(songInfo.singer || '').toLowerCase()
         const collisions: Array<{ item: CacheItem; loc: string }> = []
         for (const loc of locations) {
             for (const folder of ['cache', 'music'] as const) {
                 for (const item of indexManager.load(normalizedUsername, folder, loc, false).values()) {
                     if (item.id !== id &&
                         !item.readThrough &&
-                        item.name.toLowerCase() === targetName &&
-                        item.singer.toLowerCase() === targetSinger &&
+                        sameSong(songInfo, item) &&
                         isSameQualityTier(item.quality, quality) &&
                         (!isLyricCheck || item.hasLyric)) {
                         collisions.push({ item, loc })
@@ -3059,15 +3046,8 @@ export const checkCache = (songInfo: any, username?: string, isLyricCheck: boole
             }
         }
         const collisionFileExists = ({ item, loc }: { item: CacheItem; loc: string }) => !isLyricCheck && !!item.filename &&
-            fs.existsSync(path.join(getCacheDir(normalizedUsername, item.folder === 'music', loc, false), item.filename))
-        // 同名记录可能不止一条：优先选文件还在、且时长与请求一致的那条，其次是文件还在的
-        const wantedSec = parseDurationSeconds(songInfo.interval || songInfo.meta?.interval)
-        const sameLength = ({ item }: { item: CacheItem }) => {
-            const have = parseDurationSeconds(item.interval)
-            return wantedSec > 0 && have > 0 && Math.abs(wantedSec - have) <= 3
-        }
-        const playable = collisions.filter(collisionFileExists)
-        const collisionEntry = playable.find(sameLength) || playable[0] || collisions[0]
+            require('./audioPolicy').validFile(resolveContainedPath(getCacheDir(normalizedUsername, item.folder === 'music', loc, false), item.filename), songInfo)
+        const collisionEntry = isLyricCheck ? collisions[0] : collisions.find(collisionFileExists)
 
         if (collisionEntry) {
             const collision = collisionEntry.item
@@ -3100,18 +3080,8 @@ export const checkCache = (songInfo: any, username?: string, isLyricCheck: boole
                         const fileName = cachedAny.filename
                         const filePath = path.join(dir, fileName)
                         if (fs.existsSync(filePath)) {
-                            const expectedSec = parseDurationSeconds(songInfo.interval || songInfo.meta?.interval)
-                            if (expectedSec > 60) {
-                                const cachedDurSec = parseDurationSeconds(cachedAny.interval)
-                                const isCachedTeaser = (cachedDurSec > 0 && (cachedDurSec < 60 || cachedDurSec < expectedSec * 0.5)) ||
-                                    (cachedAny.size && cachedAny.size < 750 * 1024 && expectedSec > 120 && cachedAny.quality === '128k')
-                                if (isCachedTeaser) {
-                                    console.warn(`[文件缓存] 命中损坏的试听片段缓存 (${cachedAny.filename})，予以忽略并剔除`)
-                                    indexManager.removeByFilename(normalizedUsername, cachedAny.filename, folder, loc)
-                                    try { fs.unlinkSync(filePath) } catch { }
-                                    continue
-                                }
-                            }
+                            if (!require('./audioPolicy').validFile(filePath, songInfo.interval ? songInfo : cachedAny))
+                                continue
                             return {
                                 exists: true,
                                 path: filePath,
@@ -3610,8 +3580,11 @@ export const downloadAndCache = (...args: Parameters<typeof downloadAndCacheImpl
     if (signal?.aborted) return Promise.reject(new Error('Aborted'))
     const targetLocation = provenance.location
     const dir = provenance.customTargetDir || ensureDir(username, onlyDownload, targetLocation)
-    const key = JSON.stringify([path.resolve(dir), normalizeSongId(song), quality || 'unknown', provenance.subPathOverride ?? '', targetLocation ?? ''])
-    const signature = JSON.stringify([url, username, !!onlyDownload, cacheLyric, embedLyric,
+    const id = normalizeSongId(song)
+    const recording = !onlyDownload && !provenance.customTargetDir && durationSeconds(song.interval) &&
+        recordingSignature(song.name, song.singer)
+    const key = JSON.stringify([path.resolve(dir), recording || id, quality || 'unknown', provenance.subPathOverride ?? '', targetLocation ?? ''])
+    const signature = JSON.stringify([id, url, username, !!onlyDownload, cacheLyric, embedLyric,
         provenance.requestedSource, provenance.downloadSource, provenance.sourceName, provenance.subPathOverride, targetLocation ?? ''])
     const existing = downloadJobs.get(key)
     if (existing) {
@@ -3628,7 +3601,7 @@ export const downloadAndCache = (...args: Parameters<typeof downloadAndCacheImpl
             if (existing.signature !== signature) return downloadAndCache(...args)
         }, err => {
             // The creator may cancel, but an unaborted caller must not become paused as well.
-            if (err?.message === 'Aborted' && !signal?.aborted) return downloadAndCache(...args)
+            if ((err?.message === 'Aborted' || existing.signature !== signature) && !signal?.aborted) return downloadAndCache(...args)
             throw err
         })
     }
@@ -3838,6 +3811,9 @@ const downloadAndCacheImpl = async (songInfo: any, url: string, quality?: string
     const sourceName = provenance.sourceName || songInfo.sourceName
 
     const result = checkCache({ ...songInfo, quality, exactQuality: true, includeCustom: false }, username, false, targetLocation)
+    if (!isOnlyDownload && !isCustomTarget && (!result.exists || result.isCollision) &&
+        await require('./playbackCacheSelection').hasRecording(songInfo, quality, username))
+        return
     if (result.path) protectCachePath(result.path)
     if (result.exists && !result.isCollision) {
         const targetFolder: 'cache' | 'music' = isOnlyDownload ? 'music' : 'cache'
@@ -4063,7 +4039,7 @@ const downloadAndCacheImpl = async (songInfo: any, url: string, quality?: string
       const restoreResolver = (globalThis as any).lx?.cacheRestoreResolver
       const restoreBaseName = initialSubPath ? `${initialSubPath}/${baseName}` : baseName
       protectCachePath(path.join(dir, restoreBaseName + '.mp3'))
-      const restored = restoreResolver ? await restoreResolver(restoreUser, targetFolder, dir, restoreBaseName, quality || 'unknown', signal) : null
+        const restored = restoreResolver ? await restoreResolver(restoreUser, targetFolder, dir, restoreBaseName, quality || 'unknown', signal, songInfo) : null
       if (restored) {
         const restoredItem = indexManager.get(restoreUser, normalizeSongId(songInfo), targetFolder, quality, false)
           || indexManager.getAll(restoreUser, targetFolder).find(i => i.filename.replace(/\.[^/.]+$/, '') === restoreBaseName)
@@ -4254,29 +4230,10 @@ const downloadAndCacheImpl = async (songInfo: any, url: string, quality?: string
                 ext = inspection.extension || ext
                 const actualQuality = inspection.quality || quality || 'unknown'
 
-                // 试听片段 / 残缺音频防御检查：
-                // 如果期望时长 > 60s，但下载到的音频时长过短（如网易云等平台返回的 30s-45s 试听片段），拒绝写入缓存
-                const expectedDurationSec = parseDurationSeconds(songInfo.interval || songInfo.meta?.interval)
-                const actualDurationSec = inspection.duration ? Math.round(inspection.duration / 1000) : 0
-                if (expectedDurationSec > 60 && actualDurationSec > 0) {
-                    const isTeaser = actualDurationSec < 60 ||
-                        (actualDurationSec < expectedDurationSec * 0.5) ||
-                        (actualDurationSec <= 90 && (expectedDurationSec - actualDurationSec) > 45)
-                    if (isTeaser) {
-                        console.warn(`[文件缓存] 检测到试听片段/音频残缺 (${actualDurationSec}s vs 预期 ${expectedDurationSec}s)，拒绝写入缓存: ${songInfo.name || getFileName(songInfo, actualQuality, isOnlyDownload, username)}`)
+                    if (!require('./audioPolicy').matchesAudio(songInfo, inspection)) {
                         safeUnlink(fileStream, tempPath)
-                        fail(new Error(`试听片段 (${actualDurationSec}s / 预期 ${expectedDurationSec}s)，已拒绝写入缓存`))
+                        fail(Object.assign(new Error('音频时长或标签与原曲不符'), { code: 'RECORDING_MISMATCH' }))
                         return
-                    }
-                }
-                if (expectedDurationSec > 120 && actualDurationSec === 0) {
-                    const stat = fs.existsSync(tempPath) ? fs.statSync(tempPath) : null
-                    if (stat && stat.size < 300 * 1024) {
-                        console.warn(`[文件缓存] 检测到异常过小音频文件 (${stat.size} bytes vs 预期时长 ${expectedDurationSec}s)，拒绝写入缓存: ${songInfo.name || getFileName(songInfo, actualQuality, isOnlyDownload, username)}`)
-                        safeUnlink(fileStream, tempPath)
-                        fail(new Error(`音频文件过小 (${stat.size} bytes / 预期 ${expectedDurationSec}s)，已拒绝写入缓存`))
-                        return
-                    }
                 }
 
                 const targetSubPath = resolveTargetSubPath(actualQuality, inspection)
@@ -4911,6 +4868,9 @@ export const serveCacheFile = (req: http.IncomingMessage, res: http.ServerRespon
                 res.writeHead(403); res.end('Forbidden'); return
             }
             if (!fs.existsSync(filenamePath)) continue
+            const indexed = indexManager.getAll(owner, target, loc, false).find(item => item.filename === filename)
+            if (indexed && !require('./audioPolicy').validFile(filenamePath, indexed)) continue
+            if (require('./audioPolicy').serveAtBitrate(req, res, filenamePath)) return
             const mime: Record<string, string> = {
                 '.mp3': 'audio/mpeg',
                 '.flac': 'audio/flac',

@@ -100,3 +100,4 @@ dist-electron/
 /scrollcraft
 
 /.taste-skill
+/public/music/js/library/song_merge.js

@@ -7,7 +7,7 @@ import { lookupLocalLyrics } from './music/localLyrics'
 import { resolveDownloadLyrics, resolveSongLyricData, normalizeLyricScript, convertLyricPayloadScript, convertLyricTextScript } from './music/downloadLyrics'
 import { getVerifiedAudioSize } from './music/audioProbe'
 import { downloadInRanges } from './music/parallelDownload'
-import { selectPlaybackCache } from './music/playbackCacheSelection'
+import { selectWebCache } from './music/playbackCacheSelection'
 import { attachReadThroughCapture, canCaptureReadThrough } from './music/readThroughCapture'
 import { publishReadThrough } from './music/publishReadThrough'
 import { buildLyrics } from '../utils/lrcTool'
@@ -212,7 +212,7 @@ import {
   matchSongsToQishui,
 } from './discover/qishuiClient'
 import { convertSongsBatchKeepFailed } from './discover/songConverter'
-import { getDownloadQualityCandidates } from './music/downloadQuality'
+import { capQuality, DOWNLOAD_QUALITY_PRIORITY } from './music/downloadQuality'
 import crypto from 'node:crypto'
 import { parseCookies, resolveContainedPath, resolvePublicUrl, fetchPublicBuffer } from './auth/security'
 import { createCastHandler } from './integrations/castAccess'
@@ -1130,164 +1130,6 @@ const getAudioRemoteSize = async (audioUrl: string): Promise<number | null> => {
   return null
 }
 
-const AUTO_SOURCE_ORDER = ['wy', 'tx', 'kw', 'kg', 'mg']
-const SOURCE_MATCH_CACHE_TTL = 60_000
-const sourceMatchCache = new Map<string, { expiresAt: number, promise: Promise<any[]> }>()
-
-const normalizeSongMatchText = (value: unknown) => String(value || '')
-  .toLowerCase()
-  .replace(/[（(\[].*?[）)\]]/g, '')
-  .replace(/[\s\p{P}\p{S}]/gu, '')
-
-const normalizeSongNameText = (value: unknown) => String(value || '')
-  .toLowerCase()
-  .replace(/[\s\p{P}\p{S}]/gu, '')
-
-const splitSingerNames = (value: unknown) => String(value || '')
-  .toLowerCase()
-  .split(/[、，,&；;|/+]/)
-  .map(normalizeSongMatchText)
-  .filter(Boolean)
-
-const isSingerMatch = (candidateSinger: unknown, targetSinger: unknown) => {
-  const candidateText = normalizeSongMatchText(candidateSinger)
-  const targetText = normalizeSongMatchText(targetSinger)
-  if (!targetText) return true
-  if (!candidateText) return false
-  if (candidateText.includes(targetText) || targetText.includes(candidateText)) return true
-
-  const candidateParts = splitSingerNames(candidateSinger)
-  const targetParts = splitSingerNames(targetSinger)
-  return candidateParts.some(candidatePart => targetParts.some(targetPart => (
-    candidatePart.includes(targetPart) || targetPart.includes(candidatePart)
-  )))
-}
-
-const getSongDurationSeconds = (value: unknown) => {
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    return value > 10000 ? Math.round(value / 1000) : Math.round(value)
-  }
-
-  const text = String(value || '').trim()
-  if (!text) return 0
-  if (/^\d+(?:\.\d+)?$/.test(text)) {
-    const parsed = Number(text)
-    return parsed > 10000 ? Math.round(parsed / 1000) : Math.round(parsed)
-  }
-
-  const parts = text.split(':').map(Number)
-  if (parts.some(part => !Number.isFinite(part))) return 0
-  if (parts.length === 2) return Math.round(parts[0] * 60 + parts[1])
-  if (parts.length === 3) return Math.round(parts[0] * 3600 + parts[1] * 60 + parts[2])
-  return 0
-}
-
-const VERSION_CONFLICT_PATTERNS: Array<{ tag: string; regex: RegExp }> = [
-  { tag: 'live', regex: /\b(?:live|现场|演唱会|concert|unplugged)\b/i },
-  { tag: 'dj', regex: /\b(?:dj|remix|mix|电音|串烧|慢摇|mashup)\b/i },
-  { tag: 'instrumental', regex: /(?:伴奏|纯音乐|卡拉ok|\b(?:instrumental|karaoke|off\s*vocal)\b)/i },
-  { tag: 'cover', regex: /(?:翻唱|\b(?:cover|tribute)\b)/i },
-  { tag: 'speed', regex: /\b(?:sped\s*up|nightcore|slowed|reverb)\b/i },
-]
-
-const extractVersionTags = (name: unknown): Set<string> => {
-  const text = String(name || '')
-  const tags = new Set<string>()
-  for (const { tag, regex } of VERSION_CONFLICT_PATTERNS) {
-    if (regex.test(text)) tags.add(tag)
-  }
-  return tags
-}
-
-const hasVersionTagMismatch = (candidateName: unknown, targetName: unknown): boolean => {
-  const cTags = extractVersionTags(candidateName)
-  const tTags = extractVersionTags(targetName)
-  for (const t of cTags) if (!tTags.has(t)) return true
-  for (const t of tTags) if (!cTags.has(t)) return true
-  return false
-}
-
-const getSongMatchScore = (candidate: any, target: any, strictMatch = false) => {
-  const candidateName = normalizeSongNameText(candidate?.name)
-  const targetName = normalizeSongNameText(target?.name)
-  if (!candidateName || !targetName) return -1
-  if (strictMatch) {
-    if (candidateName !== targetName) return -1
-    if (hasVersionTagMismatch(candidate?.name, target?.name)) return -1
-  } else {
-    if (!candidateName.includes(targetName) && !targetName.includes(candidateName)) return -1
-  }
-  if (!isSingerMatch(candidate?.singer, target?.singer)) return -1
-
-  const candidateDuration = getSongDurationSeconds(candidate?.interval)
-  const targetDuration = getSongDurationSeconds(target?.interval)
-  let durationScore = 0
-  if (candidateDuration > 0 && targetDuration > 0) {
-    const durationDiff = Math.abs(candidateDuration - targetDuration)
-    const maxDiff = strictMatch ? 4 : 8
-    if (durationDiff > maxDiff) return -1
-    durationScore = 8 - durationDiff
-  }
-
-  const nameScore = candidateName === targetName ? 20 : 10
-  const candidateAlbum = normalizeSongMatchText(candidate?.albumName)
-  const targetAlbum = normalizeSongMatchText(target?.albumName)
-  const albumScore = candidateAlbum && targetAlbum && candidateAlbum === targetAlbum ? 3 : 0
-  return nameScore + durationScore + albumScore
-}
-
-const findServerSourceMatches = async (songInfo: any, username: string, strictMatch = false) => {
-  if (!songInfo?.name || !songInfo?.singer) return []
-
-  const cacheKey = [
-    username,
-    songInfo.source,
-    normalizeSongMatchText(songInfo.name),
-    normalizeSongMatchText(songInfo.singer),
-    getSongDurationSeconds(songInfo.interval),
-    strictMatch ? 'strict' : 'normal',
-  ].join(':')
-  const now = Date.now()
-  const cached = sourceMatchCache.get(cacheKey)
-  if (cached && cached.expiresAt > now) return cached.promise
-
-  for (const [key, value] of sourceMatchCache) {
-    if (value.expiresAt <= now) sourceMatchCache.delete(key)
-  }
-
-  const searchSources = AUTO_SOURCE_ORDER.filter(source => (
-    source !== songInfo.source && isSourceSupported(source, username) && musicSdk[source]?.musicSearch?.search
-  ))
-  const query = `${songInfo.name} ${songInfo.singer}`
-  const search = Promise.all(searchSources.map(async source => {
-    try {
-      const searchData = await musicSdk[source].musicSearch.search(query, 1, 20)
-      const list = Array.isArray(searchData?.list) ? searchData.list : []
-      return list.map((item: any) => ({ ...item, source }))
-    } catch (err: any) {
-      console.warn(`[自动换源] 搜索 ${source} 失败: ${err?.message || err}`)
-      return []
-    }
-  })).then(resultGroups => resultGroups.flat()
-    .map(candidate => ({ candidate, score: getSongMatchScore(candidate, songInfo, strictMatch) }))
-    .filter(item => item.score >= 0)
-    .sort((a, b) => b.score - a.score)
-    .map(item => item.candidate))
-
-  // SDK searches are not all abortable. Bound the shared cache promise and evict
-  // only this entry on timeout, so one stalled provider cannot poison later calls.
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const timeout = new Promise<any[]>(resolve => {
-    timer = setTimeout(() => {
-      if (sourceMatchCache.get(cacheKey)?.promise === promise) sourceMatchCache.delete(cacheKey)
-      resolve([])
-    }, 5000)
-  })
-  const promise = Promise.race([search, timeout]).finally(() => clearTimeout(timer))
-  sourceMatchCache.set(cacheKey, { expiresAt: now + SOURCE_MATCH_CACHE_TTL, promise })
-  return promise
-}
-
 interface ServerSongResolveResult {
   url: string
   quality: string
@@ -1298,6 +1140,8 @@ interface ServerSongResolveResult {
 }
 
 export interface ServerSongResolvePolicy {
+  signal?: AbortSignal
+  autoSwitchCustom?: boolean
   allowQualityFallback?: boolean
   sourceFallbackMode?: 'auto' | 'original_only' | 'preferred_order'
   preferredFallbackSources?: string[]
@@ -1305,128 +1149,9 @@ export interface ServerSongResolvePolicy {
   strictMatch?: boolean
 }
 
-const resolveServerSong = async (
-  rawSongInfo: any,
-  requestedQuality: string,
-  username: string,
-  allowQualityFallbackOrPolicy: boolean | ServerSongResolvePolicy,
-): Promise<ServerSongResolveResult> => {
-  const policy: ServerSongResolvePolicy = typeof allowQualityFallbackOrPolicy === 'boolean'
-    ? { allowQualityFallback: allowQualityFallbackOrPolicy }
-    : (allowQualityFallbackOrPolicy || {})
-  const allowQualityFallback = policy.allowQualityFallback !== false
-  const sourceFallbackMode = policy.sourceFallbackMode || 'auto'
-  const fallbackPriority = policy.fallbackPriority || 'quality_first'
-  const strictMatch = policy.strictMatch === true
-  const preferredOrder = Array.isArray(policy.preferredFallbackSources)
-    ? policy.preferredFallbackSources.map(s => String(s || '').trim()).filter(Boolean)
-    : []
-
-  const originalSong = normalizeSongInfo({ ...rawSongInfo })
-  if (!originalSong?.source) throw new Error('Missing song source')
-
-  const qualities = allowQualityFallback
-    ? getDownloadQualityCandidates(requestedQuality)
-    : [requestedQuality]
-  const errors: string[] = []
-  let downgradedFallback: ServerSongResolveResult | null = null
-  // Once the original attempt ends, all alternative search/resolution shares one budget.
-  let alternativeDeadline = 0
-  let alternativeExpired = false
-  const withinBudget = async <T>(work: () => Promise<T>): Promise<T> => {
-    if (!alternativeDeadline) return work()
-    if (alternativeExpired || Date.now() >= alternativeDeadline) throw new Error('Alternative source deadline exceeded')
-    let timer: ReturnType<typeof setTimeout> | undefined
-    try {
-      return await Promise.race([work(), new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          alternativeExpired = true
-          reject(new Error('Alternative source deadline exceeded'))
-        }, Math.max(0, alternativeDeadline - Date.now()))
-      })])
-    } finally {
-      clearTimeout(timer)
-    }
-  }
-
-  const tryCandidates = async (quality: string, rawCandidates: any[]) => {
-    for (const rawCandidate of rawCandidates) {
-      if (alternativeExpired || (alternativeDeadline && Date.now() >= alternativeDeadline)) return null
-      const candidate = normalizeSongInfo({ ...rawCandidate })
-      const source = candidate?.source
-      if (!source || !isSourceSupported(source, username)) continue
-
-      try {
-        const result = await withinBudget(() => callUserApiGetMusicUrl(source, candidate, quality, username, undefined, true))
-        if (!result?.url) throw new Error('audio source returned no URL')
-        const resolved = {
-          url: result.url,
-          quality: result.type || quality,
-          songInfo: candidate,
-          requestedSource: originalSong.source,
-          downloadSource: fileCache.detectDownloadSource(result.url, source),
-          sourceName: result.sourceName,
-        }
-        if (result.isLossyDowngrade) {
-          downgradedFallback ??= resolved
-          continue
-        }
-        return resolved
-      } catch (err: any) {
-        errors.push(`${source}/${quality}: ${err?.message || 'resolve failed'}`)
-      }
-    }
-    return null
-  }
-
-  const originalResult = await tryCandidates(requestedQuality, [originalSong])
-  if (originalResult) return originalResult
-
-  // 1) 同平台降音质优先（或禁止跨平台换源时）：先尝试原平台的降级音质
-  if (allowQualityFallback && (sourceFallbackMode === 'original_only' || fallbackPriority === 'source_first')) {
-    for (const quality of qualities.slice(1)) {
-      const sameSourceFallback = await tryCandidates(quality, [originalSong])
-      if (sameSourceFallback) return sameSourceFallback
-    }
-  }
-
-  if (sourceFallbackMode === 'original_only') {
-    if (downgradedFallback) return downgradedFallback
-    const strictSuffix = allowQualityFallback ? '' : `（严格目标音质 ${requestedQuality}，已禁止降级）`
-    throw new Error(`已限制仅原平台(${originalSong.source})下载${strictSuffix}：${errors.join('; ') || '无可用音源'}`)
-  }
-
-  alternativeDeadline = Date.now() + 8000
-  let matches: any[] = []
-  try {
-    matches = await withinBudget(() => findServerSourceMatches(originalSong, username, strictMatch))
-  } catch (err: any) {
-    errors.push(err?.message || 'Alternative source search failed')
-  }
-
-  if (sourceFallbackMode === 'preferred_order') {
-    if (preferredOrder.length === 0) {
-      matches = []
-    } else {
-      const rankMap = new Map(preferredOrder.map((src, idx) => [src, idx]))
-      matches = matches
-        .filter(m => rankMap.has(String(m?.source || '')))
-        .sort((a, b) => (rankMap.get(String(a?.source || '')) ?? 999) - (rankMap.get(String(b?.source || '')) ?? 999))
-    }
-  }
-
-  const switchedResult = await tryCandidates(requestedQuality, matches)
-  if (switchedResult) return switchedResult
-
-  for (const quality of qualities.slice(1)) {
-    const candidates = fallbackPriority === 'source_first' ? matches : [originalSong, ...matches]
-    const fallbackResult = await tryCandidates(quality, candidates)
-    if (fallbackResult) return fallbackResult
-  }
-
-  if (downgradedFallback) return downgradedFallback
-  throw new Error(`No downloadable source found (${errors.join('; ')})`)
-}
+const resolveServerSong = (song: any, quality: string, username: string, policy: boolean | ServerSongResolvePolicy): Promise<ServerSongResolveResult> =>
+  require('./music/resolveTrack').resolveTrack(normalizeSongInfo({ ...song }), quality, username,
+    typeof policy === 'boolean' ? { allowQualityFallback: policy } : policy)
 
 const isPathInside = (child: string, parent: string): boolean => {
   const resolvedParent = path.resolve(parent)
@@ -1562,7 +1287,7 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
       : (pathname.startsWith(playerPath + '/') || pathname === playerPath)
 
     // [新增] 根静态资源 (icon.svg / favicon.ico / manifest.json)
-    if (pathname === '/icon.svg' || pathname === '/favicon.ico' || pathname === '/manifest.json') {
+    if (pathname === '/icon.svg' || pathname === '/favicon.ico' || (!isPlayerRequest && pathname === '/manifest.json')) {
       const filePath = path.join(global.lx.staticPath, pathname.slice(1))
       if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
         serveStatic(req, res, filePath)
@@ -1642,6 +1367,8 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
         try {
           const raw = fs.readFileSync(manifestFilePath, 'utf-8')
           const manifest = JSON.parse(raw)
+          manifest.name = global.lx.config['player.name'] || manifest.name
+          manifest.short_name = manifest.name
           // 规范化当前播放器的 base URL（必须以 / 结尾）
           const effectivePlayerBase = (playerPath === '/' || playerPath === '') ? '/' : `${playerPath.replace(/\/+$/, '')}/`
           manifest.start_url = effectivePlayerBase
@@ -3413,8 +3140,8 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
             const payload = JSON.parse(body)
             const syncData = getSyncDownloadData(username!)
             if (typeof payload.enabled === 'boolean') syncData.enabled = payload.enabled
-            if (typeof payload.preferredQuality === 'string' && ['128k', '320k', 'flac', 'flac24bit'].includes(payload.preferredQuality)) {
-              syncData.preferredQuality = payload.preferredQuality
+            if (typeof payload.preferredQuality === 'string' && payload.preferredQuality) {
+              syncData.preferredQuality = capQuality(payload.preferredQuality)
             }
             if (typeof payload.downloadLyric === 'boolean') syncData.downloadLyric = payload.downloadLyric
             if (typeof payload.embedLyric === 'boolean') syncData.embedLyric = payload.embedLyric
@@ -3755,6 +3482,8 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
 
             let settings = JSON.parse(body)
 
+            if (settings.preferredQuality)
+              settings.preferredQuality = capQuality(settings.preferredQuality)
             // [核心逻辑] 如果是受限的公开用户，仅允许保存白名单内的设置项
             if (resolvedUsername === '_open' && global.lx.config['user.enablePublicRestriction']) {
               const restrictedSettings: any = {}
@@ -5315,7 +5044,7 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
         try {
           const body = await readBody(req, 24 * 1024)
           if (res.destroyed || res.writableEnded) return
-          const result = await selectPlaybackCache(JSON.parse(body), owner)
+          const result = await selectWebCache(JSON.parse(body), owner)
           if (res.destroyed || res.writableEnded) return
           res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' })
           res.end(JSON.stringify(result))
@@ -5363,11 +5092,13 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
         const openlistOnly = includeOpenlist && urlObj.searchParams.get('openlistOnly') === '1'
         let result: any = openlistOnly ? { exists: false } :
           fileCache.checkCache({ name, singer, source, songmid, songId, quality, exactQuality, interval }, username)
+        if (result.exists && result.quality && !DOWNLOAD_QUALITY_PRIORITY.includes(result.quality))
+          result = { exists: false }
         if (!result.exists && includeOpenlist) {
           const id = fileCache.normalizeSongId({ source, songmid, id: songId })
           const albumName = urlObj.searchParams.get('albumName') || urlObj.searchParams.get('album') || undefined
           const song = { source, songmid, id, name, singer, ...(albumName ? { albumName } : {}) }
-          const q = quality || '128k'
+          const q = capQuality(quality || '128k')
           const playbackSignal = AbortSignal.timeout(4000)
           for (const folder of ['music', 'cache'] as const) {
             const openlistBase = fileCache.getFileName(song, q, folder === 'music', username)
@@ -5376,7 +5107,10 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
               : ''
             const openlistTarget = openlistSubPath ? `${openlistSubPath}/${openlistBase}` : openlistBase
             const hit = await resolveOpenlistCacheEntry(username, folder, openlistTarget, { id, source, quality: q }, playbackSignal)
-            if (hit) { result = { exists: true, url: hit.url, filename: hit.filename, quality: hit.quality, folder, origin: 'openlist' }; break }
+            if (hit && await require('./music/audioPolicy').usableCloudTrack(hit.url, fileCache.parseDurationSeconds(interval), q, song)) {
+              result = { exists: true, url: hit.url, filename: hit.filename, quality: hit.quality, folder, origin: 'openlist' }
+              break
+            }
           }
         }
         if (result && result.exists && result.url && result.origin !== 'openlist' && username !== '_open' && username !== 'default') {
@@ -5534,6 +5268,11 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
               return
             }
 
+            if (quality && quality !== 'lossy' && !DOWNLOAD_QUALITY_PRIORITY.includes(quality)) {
+              res.writeHead(400)
+              res.end('Unsupported cache quality')
+              return
+            }
             // Fire and forget (background download) with Abort support
             const reqUsername = (req.headers['x-user-name'] as string) || ''
             const isPublic = !reqUsername || reqUsername === 'default' || reqUsername === 'open' || reqUsername === '_open'
@@ -13003,26 +12742,13 @@ export const startServer = async (port: number, ip: string) => {
         downloadSource: fileCache.detectDownloadSource(resolved.url, songInfo.source), sourceName: resolved.sourceName }
     }
     const songInfo = normalizeSongInfo(task.songInfo)
-    const resolved = await resolveServerSong(songInfo, task.requestedQuality, apiUsername, true)
-    return {
-      url: resolved.url,
-      quality: resolved.quality,
-      songInfo: resolved.songInfo,
-      requestedSource: resolved.requestedSource,
-      downloadSource: resolved.downloadSource,
-      sourceName: resolved.sourceName,
-    }
+    return resolveServerSong(songInfo, task.requestedQuality, apiUsername, { ...task.resolvePolicy, signal })
   })
 
   // 注入同步下载引擎的 resolver（低耦合：由此处唯一注入）
   setSongResolver(async (songInfo, quality, username, policy) => {
     const apiUsername = username === '_open' ? 'open' : username
-    const resolved = await resolveServerSong(normalizeSongInfo(songInfo), quality, apiUsername, policy ?? true)
-    return {
-      url: resolved.url,
-      quality: resolved.quality,
-      songInfo: resolved.songInfo,
-    }
+    return resolveServerSong(songInfo, quality, apiUsername, policy ?? true)
   })
 
   remasterQueue.initialize(async (songInfo, requestedQuality, username) => {

@@ -6,10 +6,11 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <meta name="referrer" content="no-referrer">
     <title>LX Music Web</title>
+    <meta name="apple-mobile-web-app-title" content="LX Music Web">
     <!-- Config MUST be loaded before PostHog -->
     <script>
         (function () {
-            var pathname = window.location.pathname;
+            var pathname = window.location.pathname.replace(/\/index\.html$/, '/');
             var baseHref = pathname.endsWith('/') ? pathname : pathname + '/';
             var baseTag = document.createElement('base');
             baseTag.href = baseHref;
@@ -21,6 +22,7 @@
     <script>
         if (window.CONFIG && window.CONFIG['player.name']) {
             document.title = window.CONFIG['player.name'];
+            document.querySelector('meta[name="apple-mobile-web-app-title"]').content = document.title;
         }
     </script>
     <!-- PostHog Analytics -->
@@ -30,9 +32,8 @@
             posthog.init('phc_vvaqX7sm3RqmiqRbMCjETTc67XKjgqeMgmYHvsZr30f', { api_host: 'https://us.i.posthog.com' })
         }
     </script>
-    <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
-    <link rel="icon" href="assets/logo.png" type="image/png">
-    <link rel="apple-touch-icon" href="assets/logo.png">
+    <link rel="icon" href="assets/player-192.png" type="image/png" sizes="192x192">
+    <link rel="apple-touch-icon" href="assets/player-180.png" sizes="180x180">
     <link rel="manifest" href="manifest.json">
     <link rel="stylesheet" href="css/theme_variables.css">
     <link rel="stylesheet" href="css/utilities.css">
@@ -3613,11 +3614,6 @@
                                             <option value="128k">标准音质</option>
                                             <option value="320k">高音质</option>
                                             <option value="flac" selected>无损音质</option>
-                                            <option value="flac24bit">24bit无损</option>
-                                            <option value="hires">高解析度</option>
-                                            <option value="atmos">空间音频</option>
-                                            <option value="atmos_plus">增强空间音频</option>
-                                            <option value="master">母带音质</option>
                                         </select>
                                     </div>
 
@@ -8791,11 +8787,6 @@
                                 <option value="128k">标准音质 (128Kbps MP3)</option>
                                 <option value="320k">高音质 (320Kbps MP3)</option>
                                 <option value="flac">无损音质 (FLAC Lossless)</option>
-                                <option value="flac24bit">24bit 无损 (FLAC Hi-Res 24bit)</option>
-                                <option value="hires">高解析度 (Hi-Res Audio)</option>
-                                <option value="atmos">空间音频 (Dolby Atmos)</option>
-                                <option value="atmos_plus">增强空间音频 (Dolby Atmos Plus)</option>
-                                <option value="master">母带音质 (Master Quality)</option>
                             </select>
                         </div>
 
@@ -9044,11 +9035,6 @@
                             <select id="sd-quality-select"
                                 onchange="window.SyncDownloadPanel.onQualityChange(this.value)"
                                 class="px-3 py-1.5 text-xs font-semibold rounded-xl bg-white dark:bg-gray-700/80 text-gray-800 dark:text-gray-200 border border-gray-200 dark:border-gray-600 shadow-xs focus:outline-none focus:ring-2 focus:ring-emerald-500/40 cursor-pointer">
-                                <option value="master">母带音质</option>
-                                <option value="atmos_plus">增强空间音频</option>
-                                <option value="atmos">空间音频</option>
-                                <option value="hires">高解析度</option>
-                                <option value="flac24bit">24bit无损</option>
                                 <option value="flac">无损音质</option>
                                 <option value="320k">高品质 (320k)</option>
                                 <option value="128k">标准 (128k)</option>

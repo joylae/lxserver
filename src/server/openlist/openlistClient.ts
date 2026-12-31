@@ -445,7 +445,7 @@ export class OpenListClient {
   /**
    * 下载远端文件到本地路径（经由 getInfo 拿到的直链 raw_url 流式写入）。
    */
-  async download(remotePath: string, localPath: string, signal?: AbortSignal, beforeReplace?: () => void, expectedHash?: string): Promise<void> {
+  async download(remotePath: string, localPath: string, signal?: AbortSignal, beforeReplace?: (tempPath: string) => void, expectedHash?: string): Promise<void> {
     await this.ensureToken(signal)
     const info = await this.getFileInfo(remotePath, signal)
     const url = info.rawUrl
@@ -460,7 +460,7 @@ export class OpenListClient {
         throw new Error('OpenList 下载文件大小与远端不一致')
       }
       if (expectedHash && hashBackupFile(tmpPath) !== expectedHash) throw new Error('OpenList 下载内容 SHA-256 校验失败')
-      beforeReplace?.()
+      beforeReplace?.(tmpPath)
       await fs.promises.rename(tmpPath, localPath)
     } catch (e) {
       await fs.promises.rm(tmpPath, { force: true }).catch(() => {})

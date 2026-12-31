@@ -231,6 +231,7 @@ function normalizeDownloadConcurrency(value) {
 
 function normalizeStoredSettings(nextSettings) {
     if (!nextSettings || typeof nextSettings !== 'object') return nextSettings;
+    nextSettings.preferredQuality = window.QualityManager.capQuality(nextSettings.preferredQuality);
     delete nextSettings.remasterRetryManifest;
     nextSettings.enableCrossfade = false;
     nextSettings.disablePreloadSkip = true;
@@ -3434,49 +3435,13 @@ function showInitialSearchState() {
 
 function getQualityTags(item) {
     const tags = [];
-    // 兼容多种音质字段位置:
-    // 1. types / _types (旧版/部分源)
-    // 2. qualitys / _qualitys (新版/标准)
-    // 3. meta.qualitys (收藏列表)
-    // 聚合搜索合并出来的歌曲：取各平台音质的并集
-    const merged = Array.isArray(item._alternates) && item._alternates.length && window.QualityManager;
-    const rawTypes = merged ? window.QualityManager.getAvailableQualities(item).map(type => ({ type })) :
-        item.types || item._types ||
-        item.qualitys || item._qualitys ||
-        (item.meta && (item.meta.qualitys || item.meta._qualitys)) ||
-        {};
-
-    // Normalize types check
-    let has320 = false;
-    let hasFlac = false;
-    let hasHiRes = false;
-    let hasAtmos = false;
-    let hasMaster = false;
-
-    if (Array.isArray(rawTypes)) {
-        const isConcrete = t => !(t && t.isPlatformQuality);
-        has320 = rawTypes.some(t => t.type === '320k');
-        hasFlac = rawTypes.some(t => t.type === 'flac');
-        hasHiRes = rawTypes.some(t => (t.type === 'flac24bit' || t.type === 'hires') && isConcrete(t));
-        hasAtmos = rawTypes.some(t => (t.type === 'atmos' || t.type === 'atmos_plus') && isConcrete(t));
-        hasMaster = rawTypes.some(t => t.type === 'master' && isConcrete(t));
-    } else if (rawTypes && typeof rawTypes === 'object') {
-        has320 = !!rawTypes['320k'];
-        hasFlac = !!rawTypes['flac'];
-        hasHiRes = !!(rawTypes['flac24bit'] && !rawTypes['flac24bit'].isPlatformQuality) || !!(rawTypes.hires && !rawTypes.hires.isPlatformQuality);
-        hasAtmos = !!(rawTypes.atmos && !rawTypes.atmos.isPlatformQuality) || !!(rawTypes.atmos_plus && !rawTypes.atmos_plus.isPlatformQuality);
-        hasMaster = !!(rawTypes.master && !rawTypes.master.isPlatformQuality);
-    }
-
-    // [New] 额外检查具体音质字段 (适用于本地歌曲或已确定音质的播放中歌曲)
+    const available = window.QualityManager.getAvailableQualities(item);
     const q = item.quality || item.type;
-    if (q) {
-        if (q === 'master') hasMaster = true;
-        else if (q === 'atmos' || q === 'atmos_plus') hasAtmos = true;
-        else if (q === 'flac24bit' || q === 'hires') hasHiRes = true;
-        else if (q === 'flac') hasFlac = true;
-        else if (q === '320k') has320 = true;
-    }
+    const has320 = q === '320k' || available.includes('320k');
+    const hasFlac = q === 'flac' || available.includes('flac');
+    const hasHiRes = q === 'flac24bit' || q === 'hires';
+    const hasAtmos = q === 'atmos' || q === 'atmos_plus';
+    const hasMaster = q === 'master';
 
     if (hasMaster) tags.push('<span class="song-tag t-badge-purple border-purple-200 dark:border-purple-500/30 transition-colors">Master</span>');
     else if (hasAtmos) tags.push('<span class="song-tag t-badge-cyan border-cyan-200 dark:border-cyan-500/30 transition-colors">Atmos</span>');
@@ -7467,7 +7432,9 @@ const prefetchManager = {
 
     key(song, quality) {
         const cleaned = cleanSongData(song);
-        return JSON.stringify([cleaned.source || '', String(cleaned.id), quality]);
+        return JSON.stringify([cleaned.source || '', String(cleaned.id), quality,
+            settings.playbackErrorPriority, settings.enableAutoSwitchSource, settings.enableAutoDegradeQuality,
+            settings.enableAutoSwitchApiSource, settings.mergeSourcePriority, settings.preferServerCache]);
     },
 
     set(song, quality, data) {
@@ -7583,7 +7550,7 @@ const cacheLookupUnavailable = () => Object.assign(new Error('服务器缓存暂
 async function checkPlaybackCache(members, quality, exactQuality, signal, excludedFiles) {
     const songs = members.map(member => {
         const { id, source, name, singer, interval } = cleanSongData(member);
-        return { id, source, name, singer, interval };
+        return { id, source, name, singer, interval, albumName: member.albumName || member.meta?.albumName, subtitle: member.subtitle };
     });
     const body = JSON.stringify({
         songs, quality, exactQuality,
@@ -7715,7 +7682,7 @@ async function refreshPrefetchedCache(song, result, quality = result.quality, op
     // Explicit library files do not need a lookup.
     if ((song.isLocal || song.url?.startsWith('/api/music/cache/file') || song.url?.startsWith('/api/music/custom/file')) && song.url) return result;
     // A prefetched local result is a hint, not proof the same file still exists.
-    const cached = await resolvePlaybackCache(song, quality, { ...options, resolvedSong: result.songInfo });
+    const cached = await resolvePlaybackCache(song, quality, { ...options, exactQuality: options.exactQuality || (quality === 'flac' && result.quality === 'flac'), foregroundCache: false, resolvedSong: result.songInfo });
     if (cached) return { ...result, ...cached, sourceName: undefined, sourceId: undefined, hasMoreSources: false, triedPlatforms: undefined };
     if (result.sourceType === 'server_cache' ||
         (settings.preferServerCache === false && result.sourceType === 'openlist') ||
@@ -7731,247 +7698,87 @@ async function refreshPrefetchedCache(song, result, quality = result.quality, op
  * 包含：本地/服务器缓存检查、在线解析、自动降级逻辑
  */
 async function resolveSongUrl(song, quality, isSilent = false, isRetry = false, disableFallback = false, options = {}) {
-    const triedCandidates = new Set();
-    try {
-        if (song._alternates?.length && window.SongMerge) {
-            if (settings.preferServerCache !== false && !options.skipPlaybackCache && isRetry !== 'local_retry' && isRetry !== 'download') {
-                const hit = await resolvePlaybackCache(song, options.cacheQuality || quality, {
-                    ...options, exactQuality: options.exactCacheQuality ?? options.exactQuality ?? !!isRetry,
-                });
-                if (hit) return hit;
-            }
-            const candidates = await window.SongMerge.candidates(song, quality);
-            let lastError = null;
-            for (const candidate of candidates) {
-                triedCandidates.add(candidate);
-                const startedAt = Date.now();
-                try {
-                    const candidateQuality = window.SongMerge.requestQuality(candidate, quality);
-                    const result = await fetchSongUrl(candidate, candidateQuality, isRetry, isSilent, { ...options, skipPlaybackCache: true });
-                    if (result.errorMsg) throw new Error(result.errorMsg);
-                    if (result.sourceType === 'normal') window.SongMerge.record(candidate.source, true, Date.now() - startedAt);
-                    const triedPlatforms = [...new Set([...triedCandidates].map(member => member.source).filter(Boolean))];
-                    return candidate === song ? { ...result, triedPlatforms } : { ...result, triedPlatforms, songInfo: candidate, switchedSource: true, originalSource: song.source };
-                } catch (candidateError) {
-                    if (candidateError.errorCode === 'NO_AVAILABLE_SOURCE' && candidates.length < 2) throw candidateError;
-                    window.SongMerge.record(candidate.source, false, 0);
-                    lastError = candidateError;
-                }
-            }
-            throw lastError || new Error('No playable candidate');
-        }
-        const result = await fetchSongUrl(song, quality, isRetry, isSilent, options);
-        if (result.errorMsg) throw new Error(result.errorMsg);
-        return result;
-    } catch (error) {
-        if (triedCandidates.size) {
-            error.triedPlatforms = [...new Set([...triedCandidates].map(candidate => candidate.source).filter(Boolean))];
-        }
-        if (disableFallback || error.code === 'CACHE_LOOKUP_UNAVAILABLE' || error.errorCode === 'NO_AVAILABLE_SOURCE' || error.name === 'AbortError' || error.status === 401 || error.status === 403) {
-            throw error;
-        }
-
-        // 默认降级/换源的 fallback 逻辑 (用于预读或下载等不直接受播放器重试接管的场景)
-        const isPlatformNotSupported = error.message && (
-            error.message.includes('未找到支持') ||
-            error.message.includes('not supported')
-        );
-
-        // 解析降级/换源优先级
-        const order = (settings.playbackErrorPriority || 'platform,quality,next').split(',');
-        const steps = [];
-        for (const key of order) {
-            if (key === 'quality' && !options.exactQuality && settings.enableAutoDegradeQuality !== false) {
-                steps.push('degrade');
-            } else if (key === 'platform' && settings.enableAutoSwitchSource !== false) {
-                steps.push('switch_platform');
-            }
-        }
-
-        const fallbackRetryMode = (isRetry === 'local_retry' || isRetry === 'download') ? isRetry : true;
-
-        for (const step of steps) {
-            if (step === 'degrade') {
-                const nextQuality = isPlatformNotSupported ? null : window.QualityManager.getNextLowerQuality(quality, song);
-                if (nextQuality) {
-                    if (!isSilent) {
-                        const fromName = window.QualityManager.getQualityDisplayName(quality);
-                        const toName = window.QualityManager.getQualityDisplayName(nextQuality);
-                        RecoveryToast.show(song, `从 ${fromName} 降级到 ${toName} 播放...`, {
-                            triedPlatform: song.source,
-                            quality: nextQuality,
-                            status: 'trying'
-                        });
-                    }
-                    return await resolveSongUrl(song, nextQuality, isSilent, fallbackRetryMode, false, { ...options, cacheQuality: nextQuality, exactCacheQuality: true, skipPlaybackCache: false });
-                }
-            } else if (step === 'switch_platform') {
-                // Requested-quality filtering can leave lower-quality alternatives untried.
-                const matches = await findOtherSourceMatches(song, isSilent, {
-                    excludePlatforms: [...new Set([...triedCandidates].map(candidate => candidate.source))],
-                });
-                const untried = matches.filter(candidate => !triedCandidates.has(candidate));
-                if (!untried.length) continue;
-                if (!isSilent) {
-                    console.log(`[AutoSource] 原始源解析失败，准备尝试全网匹配: ${song.name}`);
-                    RecoveryToast.show(song, '原始源解析失败，正在全网搜索备选源...');
-                }
-                for (const matchedSong of untried) {
-                    const targetPlatform = getSourceName(matchedSong.source);
-                    if (!isSilent) {
-                        RecoveryToast.show(matchedSong, `找到备选源，尝试从 [${targetPlatform}] 播放...`, {
-                            triedPlatform: matchedSong.source,
-                            status: 'trying'
-                        });
-                    }
-                    const bestNextQuality = options.exactQuality ? quality : window.QualityManager.getBestQuality(matchedSong, settings.preferredQuality || 'flac');
-                    let matchedResult;
-                    try {
-                        triedCandidates.add(matchedSong);
-                        matchedResult = await fetchSongUrl(matchedSong, bestNextQuality, fallbackRetryMode, isSilent, { ...options, skipPlaybackCache: false });
-                        if (matchedResult.errorMsg) throw new Error(matchedResult.errorMsg);
-                    } catch (_) { continue; }
-                    return {
-                        ...matchedResult,
-                        songInfo: matchedSong,
-                        switchedSource: true,
-                        originalSource: song.source
-                    };
-                }
-            }
-        }
-
-        throw error;
+    const download = isRetry === 'download';
+    const local = song.isLocal || song.url?.startsWith('/api/music/cache/file') || song.url?.startsWith('/api/music/custom/file');
+    const linked = !song._isCustomDir && ['kw', 'tx', 'kg', 'wy', 'mg'].includes(song.source);
+    if (local && (!linked || download)) return fetchSongUrl(song, quality, isRetry, isSilent, options);
+    const wanted = isRetry ? quality : options.cacheQuality || quality;
+    const tiers = window.QualityManager?.QUALITY_PRIORITY || ['flac', '320k', '128k'];
+    const start = Math.max(0, tiers.indexOf(wanted));
+    let cached;
+    if ((!isRetry || isRetry === true) && !options.skipPlaybackCache && settings.preferServerCache !== false) {
+        cached = await resolvePlaybackCache(song, wanted, options);
+        if (cached?.quality === wanted) return cached;
     }
+    const exact = options.exactQuality || settings.enableAutoDegradeQuality === false;
+    const end = cached && !exact ? tiers.indexOf(cached.quality) : (disableFallback || exact ? start + 1 : tiers.length);
+    const tried = new Set();
+    let lastError;
+    let matches;
+    const tryTrack = async (track, tier) => {
+        checkPlaybackStillCurrent(options);
+        tried.add(track.source);
+        const candidate = track === song ? song : { ...track, interval: song.interval,
+            meta: { ...track.meta, interval: song.interval } };
+        const online = local ? { ...candidate, url: undefined, isLocal: false } : candidate;
+        try {
+            const result = await fetchSongUrl(online, tier, isRetry, isSilent, {
+                ...options, cacheQuality: tier, exactQuality: true, skipPlaybackCache: true, losslessOnly: tier === 'flac' && !!cached
+            });
+            checkPlaybackStillCurrent(options);
+            if (!result.url || result.errorMsg || (result.quality && result.quality !== tier))
+                throw new Error(result.errorMsg || '音源未返回请求音质');
+            const triedPlatforms = [...tried];
+            return track === song ? { ...result, triedPlatforms } :
+                { ...result, triedPlatforms, songInfo: candidate, switchedSource: true, originalSource: song.source };
+        } catch (error) {
+            if (error.name === 'AbortError' || error.status === 401 || error.status === 403 ||
+                error.errorCode === 'NO_AVAILABLE_SOURCE' || error.code === 'CACHE_LOOKUP_UNAVAILABLE') throw error;
+            lastError = error;
+        }
+    };
+    const sourceFirst = !exact && settings.playbackErrorPriority?.split(',')[0] === 'quality';
+    const requested = tiers.slice(start, end);
+    if (sourceFirst) {
+        const originals = cached?.switchedSource ? tiers.slice(start) : requested;
+        for (const tier of originals) {
+            const direct = await tryTrack(song, tier);
+            if (direct) return direct;
+        }
+        if (cached && !cached.switchedSource) return cached;
+    }
+    for (const tier of requested) {
+        if (sourceFirst && disableFallback && !cached) break;
+        tried.clear();
+        if (sourceFirst) tried.add(song.source);
+        else {
+            const direct = await tryTrack(song, tier);
+            if (direct) return direct;
+        }
+        if (settings.enableAutoSwitchSource === false) continue;
+        const known = (song._alternates || []).filter(track => window.SongMerge.sameSong(track, song));
+        for (const track of known) {
+            const result = await tryTrack(track, tier);
+            if (result) return result;
+        }
+        if (disableFallback && !cached) break;
+        matches ??= await findOtherSourceMatches(song, true, { excludePlatforms: [...tried], ignoreSupportedFilter: download });
+        for (const track of matches) {
+            const result = await tryTrack(track, tier);
+            if (result) return result;
+        }
+    }
+    checkPlaybackStillCurrent(options);
+    if (cached && !exact) return cached;
+    throw Object.assign(lastError || new Error('未找到符合原曲与音质要求的音源'), { triedPlatforms: [...tried] });
 }
 
 async function resolveDownloadSongUrl(song, quality, isSilent = true) {
-    const tried = new Set();
-    let lastError = null;
-
-    const requestedQuality = quality || settings.preferredQuality || 'flac';
-    const qualityPriority = window.QualityManager?.QUALITY_PRIORITY || ['flac', '320k', '128k'];
-    const startIndex = qualityPriority.indexOf(requestedQuality);
-    const qualitiesToTry = startIndex >= 0 ? qualityPriority.slice(startIndex) : [requestedQuality];
-
-    const trySingle = async (candidateSong, targetQuality) => {
-        const candidateId = candidateSong.id || candidateSong.songmid || candidateSong.songId || candidateSong.hash || candidateSong.copyrightId || candidateSong.mid || candidateSong.mediaMid || `${candidateSong.name || ''}_${candidateSong.singer || ''}_${candidateSong.interval || ''}`;
-        const key = `${candidateSong.source || ''}_${candidateId}_${targetQuality}`;
-        if (tried.has(key)) return null;
-        tried.add(key);
-
-        try {
-            const result = await fetchSongUrl(candidateSong, targetQuality, 'download', isSilent);
-            if (result.errorMsg) throw new Error(result.errorMsg);
-            return result;
-        } catch (err) {
-            if (err.errorCode === 'NO_AVAILABLE_SOURCE') throw err;
-            lastError = err;
-            console.warn(`[DownloadResolve] 解析失败: ${candidateSong.name} via ${candidateSong.source} (${targetQuality})`, err);
-            return null;
-        }
-    };
-
-    // 0. 聚合搜索合并出来的歌曲：先在各平台的条目里按「有该音质、可解析、历史最快」的顺序找所请求音质
-    if (song._alternates?.length) {
-        for (const candidate of await window.SongMerge.candidates(song, requestedQuality)) {
-            const mergedExact = await trySingle(candidate, window.SongMerge.requestQuality(candidate, requestedQuality));
-            if (!mergedExact) continue;
-            return candidate === song ? mergedExact : { ...mergedExact, songInfo: candidate, switchedSource: true, originalSource: song.source };
-        }
-    }
-
-    // 1. 先在原平台尝试所请求音质
-    const originalExact = await trySingle(song, requestedQuality);
-    if (originalExact) return originalExact;
-
-    // 2. 原平台没有该音质时，优先在备选源中寻找所请求音质（而非立即降级原源）
-    let matches = [];
-    if (settings.enableAutoSwitchSource !== false) {
-        matches = await findOtherSourceMatches(song, isSilent, { ignoreSupportedFilter: true });
-        for (const matchedSong of matches) {
-            const matchedExact = await trySingle(matchedSong, requestedQuality);
-            if (matchedExact) {
-                return {
-                    ...matchedExact,
-                    songInfo: matchedSong,
-                    switchedSource: true,
-                    originalSource: song.source
-                };
-            }
-        }
-    }
-
-    // 3. 所有候选源均无目标音质时，再按音质降级阶梯逐级尝试（原源与备选源共同兜底）
-    if (window.QualityManager && settings.enableAutoDegradeQuality !== false) {
-        for (const lowerQuality of qualitiesToTry.slice(1)) {
-            const fallbackOriginal = await trySingle(song, lowerQuality);
-            if (fallbackOriginal) return fallbackOriginal;
-
-            for (const matchedSong of matches) {
-                const fallbackMatched = await trySingle(matchedSong, lowerQuality);
-                if (fallbackMatched) {
-                    return {
-                        ...fallbackMatched,
-                        songInfo: matchedSong,
-                        switchedSource: true,
-                        originalSource: song.source
-                    };
-                }
-            }
-        }
-    }
-
-    throw lastError || new Error('未找到可下载的备选源');
-}
-
-function normalizeSongMatchText(value) {
-    return String(value || '')
-        .toLowerCase()
-        .replace(/[（(].*?[）)]/g, '')
-        .replace(/[\s·・,，.。!！?？:：;；'"‘’“”《》<>【】[\]()（）\-_/\\]/g, '');
-}
-
-function isSingerMatch(sourceSinger, targetSinger) {
-    const sourceText = normalizeSongMatchText(sourceSinger);
-    const targetText = normalizeSongMatchText(targetSinger);
-    if (!targetText) return true;
-    if (!sourceText) return false;
-    if (sourceText.includes(targetText) || targetText.includes(sourceText)) return true;
-
-    const splitSinger = value => String(value || '')
-        .toLowerCase()
-        .split(/[、,，/&／|;；]+/)
-        .map(normalizeSongMatchText)
-        .filter(Boolean);
-    const sourceParts = splitSinger(sourceSinger);
-    const targetParts = splitSinger(targetSinger);
-    return sourceParts.some(sourcePart => targetParts.some(targetPart => sourcePart.includes(targetPart) || targetPart.includes(sourcePart)));
+    return resolveSongUrl(song, window.QualityManager.capQuality(quality || settings.preferredQuality), isSilent, 'download');
 }
 
 function getSongMatchScore(item, song) {
-    const targetName = normalizeSongMatchText(song.name);
-    const itemName = normalizeSongMatchText(item.name);
-    if (!targetName || !itemName) return -1;
-    if (!itemName.includes(targetName) && !targetName.includes(itemName)) return -1;
-
-    if (!isSingerMatch(item.singer, song.singer)) return -1;
-
-    const targetDuration = timeToSeconds(song.interval);
-    const itemDuration = timeToSeconds(item.interval);
-    let durationScore = 0;
-    if (targetDuration > 0 && itemDuration > 0) {
-        const durationDiff = Math.abs(targetDuration - itemDuration);
-        if (durationDiff > 8) return -1;
-        durationScore = 8 - durationDiff;
-    }
-
-    let nameScore = 0;
-    if (itemName === targetName) nameScore = 20;
-    else if (itemName.includes(targetName) || targetName.includes(itemName)) nameScore = 10;
-
-    const sameAlbum = item.albumName && song.albumName && normalizeSongMatchText(item.albumName) === normalizeSongMatchText(song.albumName);
-    return nameScore + durationScore + (sameAlbum ? 3 : 0);
+    return window.SongMerge.matchScore(item, song);
 }
 
 function getSongDurationDiff(item, song) {
@@ -7994,7 +7801,7 @@ async function findOtherSourceMatches(song, isSilent = false, options = {}) {
     const excluded = new Set(options.excludePlatforms || []);
     // Keep known untried members fast; only search other platforms once exhausted.
     if (Array.isArray(song._alternates) && song._alternates.length) {
-        const remaining = [song, ...song._alternates].filter(member => !excluded.has(member.source));
+        const remaining = song._alternates.filter(member => !excluded.has(member.source) && window.SongMerge.sameSong(member, song));
         if (remaining.length) return remaining;
     }
     if (!song.name || !song.singer) return [];
@@ -8014,8 +7821,8 @@ async function findOtherSourceMatches(song, isSilent = false, options = {}) {
             });
         }
 
-        // 2. 切换到和当前不同源，并且根据优先级排列 (网易、QQ、酷我、酷狗、咪咕)
-        const baseOrder = ['wy', 'tx', 'kw', 'kg', 'mg'];
+        // 2. 切换到和当前不同源，并且根据优先级排列
+        const baseOrder = getMergeSourcePriority();
         const searchSourcesOrdered = baseOrder.filter(s => s !== song.source && !excluded.has(s));
 
         // 3. 过滤出自定义源支持解析的平台
@@ -8037,12 +7844,15 @@ async function findOtherSourceMatches(song, isSilent = false, options = {}) {
 
         if (!isSilent) showInfo('正在自动尝试换源匹配...');
 
-        const searchPromises = searchSources.map(s =>
-            fetch(`${API_BASE}/search?name=${encodeURIComponent(query)}&source=${s}&page=1&limit=20`, { headers })
+        const searchPromises = searchSources.map(async source => {
+            const lookup = name => fetch(`${API_BASE}/search?name=${encodeURIComponent(name)}&source=${source}&page=1&limit=20`, { headers })
                 .then(res => res.json())
-                .then(data => (data.list || []).map(item => ({ ...item, source: s })))
-                .catch(() => [])
-        );
+                .then(data => (data.list || []).map(item => ({ ...item, source })))
+                .catch(() => []);
+            const list = await lookup(query);
+            if (source === 'tx' && !list.some(item => getSongMatchScore(item, song) >= 0)) return lookup(song.name);
+            return list;
+        });
 
         const allResults = await Promise.all(searchPromises);
         const flatResults = allResults.flat();
@@ -8064,7 +7874,7 @@ async function findOtherSourceMatches(song, isSilent = false, options = {}) {
         if (matches.length === 0) {
             console.log(`[AutoSource] 未找到合适的匹配结果 (Total searched: ${flatResults.length})`);
         }
-        return matches.sort((a, b) => (b._matchScore || 0) - (a._matchScore || 0));
+        return matches.sort((a, b) => b._matchScore - a._matchScore);
     } catch (e) {
         console.warn('[AutoSource] 匹配逻辑执行出错:', e);
         return [];
@@ -8186,15 +7996,22 @@ function addPlaybackCapture(url, originalUrl, offer) {
 async function fetchSongUrl(song, quality, isRetry = false, isSilent = false, options = {}) {
     checkPlaybackStillCurrent(options);
     const cleanedSong = cleanSongData(song);
-    const cacheKey = `lx_url_${cleanedSong.id}_${quality}`;
+    const cacheKey = `lx_url_v82_${cleanedSong.id}_${quality}`;
 
     // 0. 本地文件/带有本地播放 URL 的歌曲：直接播放本地文件，无需走在线 API 解析
     const isCustomUrl = !!song.url?.startsWith('/api/music/custom/file');
     const isLocalOnly = song.source === 'local' || song.source === 'custom' || song._isCustomDir || song.folder === 'custom' || isCustomUrl ||
         (song.isLocal && !['wy', 'tx', 'kw', 'kg', 'mg', 'bd'].includes(song.source));
-    if ((song.isLocal || song.url?.startsWith('/api/music/cache/file') || song.url?.startsWith('/api/music/custom/file')) && song.url && (!isRetry || isLocalOnly)) {
+    if (!options.losslessOnly && (song.isLocal || song.url?.startsWith('/api/music/cache/file') || song.url?.startsWith('/api/music/custom/file')) && song.url && (!isRetry || isLocalOnly)) {
         console.log(`[Cache] Direct Local File Hit: ${song.name}`);
         let localUrl = await applyAutoProxy(song.url, song);
+        const limit = parseInt(options.cacheQuality || quality, 10);
+        const bitrate = song.quality === 'flac' || /[.]flac(?:$|[?&])/i.test(song.url) ? Infinity : parseInt(song.quality, 10);
+        if (isRetry !== 'download' && [128, 192, 320].includes(limit) && bitrate > limit &&
+            /^\/api\/music\/(cache|custom)\/file/.test(localUrl)) {
+            localUrl += (localUrl.includes('?') ? '&' : '?') + 'playKbps=' + limit;
+            return { url: localUrl, sourceType: 'server_cache', quality: limit + 'k', folder: song.folder || 'cache' };
+        }
         checkPlaybackStillCurrent(options);
         const localFolder = (song._isCustomDir || song.folder === 'custom' || isCustomUrl || /folder=custom/.test(song.url))
             ? 'custom'
@@ -8226,7 +8043,7 @@ async function fetchSongUrl(song, quality, isRetry = false, isSilent = false, op
         }
     }
 
-    const allowLinkCache = !isRetry && settings.enableSongUrlCache !== false;
+    const allowLinkCache = !isRetry && !options.losslessOnly && settings.enableSongUrlCache !== false;
     if (allowLinkCache) {
         let cachedUrl = localStorage.getItem(cacheKey);
         if (cachedUrl) {
@@ -8326,6 +8143,8 @@ async function fetchSongUrl(song, quality, isRetry = false, isSilent = false, op
 
         const result = await res.json();
         if (result.url) {
+            if (result.isLossyDowngrade || result.type === 'lossy' || (options.exactQuality && result.type && result.type !== quality))
+                throw new Error('当前音源未返回请求音质');
             // 使用异步统一代理函数
             const relay = await applyAutoProxy(result.url, song);
             checkPlaybackStillCurrent(options);
@@ -8336,7 +8155,7 @@ async function fetchSongUrl(song, quality, isRetry = false, isSilent = false, op
             const finalUrl = captureUrl || relay;
 
             // Never persist a short-lived capture offer or start its duplicate download.
-            if (!captureUrl && settings.enableSongUrlCache !== false) {
+            if (!captureUrl && !result.isLossyDowngrade && result.type !== 'lossy' && settings.enableSongUrlCache !== false) {
                 try {
                     localStorage.setItem(cacheKey, finalUrl);
                     updateStorageStatsUI();
@@ -8512,8 +8331,10 @@ async function prefetchNextSong(startFromIndex = null, depth = 0, generation = n
     if (!nextSong) return;
 
     try {
-        const targetQual = window.QualityManager.getBestQuality(nextSong, settings.preferredQuality || 'flac');
-        const canCommit = () => isCurrent() && targetQual === window.QualityManager.getBestQuality(nextSong, settings.preferredQuality || 'flac');
+        const targetQual = window.QualityManager.capQuality(settings.preferredQuality || 'flac');
+        const targetKey = prefetchManager.key(nextSong, targetQual);
+        const canCommit = () => isCurrent() &&
+            targetKey === prefetchManager.key(nextSong, window.QualityManager.capQuality(settings.preferredQuality || 'flac'));
 
         // 1. 检查内存缓存
         let result = prefetchManager.get(nextSong, targetQual);
@@ -8540,7 +8361,7 @@ async function prefetchNextSong(startFromIndex = null, depth = 0, generation = n
         const alive = await probeUrl(result.url);
         if (!canCommit()) return;
         if (!alive) {
-            localStorage.removeItem(`lx_url_${cleanSongData(nextSong).id}_${targetQual}`);
+            localStorage.removeItem(`lx_url_v82_${cleanSongData(nextSong).id}_${targetQual}`);
             result = await resolveSongUrl(nextSong, targetQual, true, true, false, { ...cacheOptions, skipPlaybackCache: true });
             if (!canCommit()) return;
         }
@@ -8849,7 +8670,7 @@ function updateAdminUI() {
 let playbackCacheUpgrade = null;
 let activeCacheUpgrade = null;
 const cacheUpgradeAttempts = new Map();
-const CACHE_UPGRADE_TIERS = ['hires', 'flac', '320k', '192k', '128k'];
+const CACHE_UPGRADE_TIERS = window.QualityManager.QUALITY_PRIORITY;
 const cacheUpgradeContext = () => JSON.stringify([
     playbackAccount(), settings.serverCacheLocation || '',
     settings.enableAutoSwitchSource !== false, settings.enableAutoSwitchApiSource !== false,
@@ -10291,7 +10112,7 @@ async function runRecoveryFlow(error, savedResumeTime, state = currentRecoverySt
         let cached;
         try {
             cached = await resolvePlaybackCache(original, wanted, {
-                isCurrent, exactQuality: state.explicitQuality || settings.enableAutoDegradeQuality === false,
+                isCurrent, exactQuality: true,
                 excludedFiles: state.failedCacheFiles,
             });
         } catch (cacheError) {
@@ -10396,7 +10217,7 @@ async function runRecoveryFlow(error, savedResumeTime, state = currentRecoverySt
             : state.currentQuality;
         const triedSources = refreshCachedTrack ? [] : state.triedApiSourcesByPlatform[currentPlatform];
         if (refreshCachedTrack && failedResult.sourceType === 'cache') {
-            try { localStorage.removeItem(`lx_url_${cleanSongData(state.currentSong).id}_${wantedQuality}`); } catch (_) { }
+            try { localStorage.removeItem(`lx_url_v82_${cleanSongData(state.currentSong).id}_${wantedQuality}`); } catch (_) { }
         }
         const platformName = typeof getSourceName === 'function' ? getSourceName(currentPlatform) : currentPlatform.toUpperCase();
         const failedName = state.currentApiSourceName || '当前自定义源';
@@ -10482,16 +10303,27 @@ async function runRecoveryFlow(error, savedResumeTime, state = currentRecoverySt
     const currentStep = steps[currentStepIndex];
     console.log(`[Recovery] Executing recovery step: ${currentStep} (${currentStepIndex + 1}/${steps.length})`);
 
+    const startAlternateTier = quality => {
+        state.currentQuality = quality;
+        state.cacheTargetQuality = quality;
+        state.currentSong = original;
+        state.triedPlatforms = [original.source];
+        state.triedApiSourcesByPlatform = {};
+        state.currentApiSourceName = '';
+        state.samePlatformExhausted = true;
+    };
     if (currentStep === 'degrade') {
-        if (error?.errorCode === 'PLATFORM_SOURCE_UNAVAILABLE') {
-            state.currentStepIndex++;
-            await runRecoveryFlow(error, effectiveResumeTime, state);
-            return;
-        }
-        const nextQuality = window.QualityManager.getNextLowerQuality(state.currentQuality, state.currentSong);
+        const nextQuality = window.QualityManager.getNextLowerQuality(state.currentQuality);
         if (nextQuality && !state.triedQualities.includes(nextQuality)) {
             state.currentQuality = nextQuality;
             state.triedQualities.push(nextQuality);
+            state.currentSong = original;
+            state.cacheTargetQuality = nextQuality;
+            state.triedPlatforms = [];
+            state.triedApiSourcesByPlatform = { [original.source]: [] };
+            const switchStep = steps.indexOf('switch_platform');
+            if (switchStep >= 0 && switchStep < currentStepIndex) state.currentStepIndex = switchStep;
+            state.currentApiSourceName = '';
             state.samePlatformExhausted = false; // 新音质重新允许探测可用源
 
             const fromName = window.QualityManager.getQualityDisplayName(state.triedQualities[state.triedQualities.length - 2]);
@@ -10512,8 +10344,8 @@ async function runRecoveryFlow(error, savedResumeTime, state = currentRecoverySt
             // Re-invoke playSong with isRetry = true so we don't reset recovery state
             playSong(state.currentSong, state.currentIndex, nextQuality, false, true);
         } else {
-            // Quality degradation failed/exhausted, move to next recovery step
             state.currentStepIndex++;
+            if (steps[state.currentStepIndex] === 'switch_platform') startAlternateTier(state.originalQuality);
             await runRecoveryFlow(error, effectiveResumeTime, state);
         }
     } else if (currentStep === 'switch_platform') {
@@ -10528,7 +10360,7 @@ async function runRecoveryFlow(error, savedResumeTime, state = currentRecoverySt
         let matchedSong = matches.find(song => !state.triedPlatforms.includes(song.source));
         if (matchedSong) {
             // Retry only this member, not the entire group (which could select a failed alternate again).
-            matchedSong = { ...matchedSong };
+            matchedSong = { ...matchedSong, interval: original.interval, meta: { ...matchedSong.meta, interval: original.interval } };
             delete matchedSong._alternates;
             state.currentSong = matchedSong;
             state.triedPlatforms.push(matchedSong.source);
@@ -10537,10 +10369,7 @@ async function runRecoveryFlow(error, savedResumeTime, state = currentRecoverySt
             }
             state.currentApiSourceName = '';
             state.samePlatformExhausted = false; // 新平台重置源耗尽状态
-            const bestNextQuality = state.explicitQuality ? state.originalQuality : window.QualityManager.getBestQuality(matchedSong, settings.preferredQuality || 'flac');
-            state.currentQuality = bestNextQuality;
-            state.triedQualities = [bestNextQuality];
-
+            const bestNextQuality = state.currentQuality;
             const platformName = getSourceName(matchedSong.source);
             const qualityName = window.QualityManager.getQualityDisplayName(bestNextQuality);
             RecoveryToast.show(matchedSong, `找到备选源，尝试从 [${platformName}] (${qualityName}) 播放...`, {
@@ -10559,8 +10388,11 @@ async function runRecoveryFlow(error, savedResumeTime, state = currentRecoverySt
             // Keep this recovery step active so another platform can be tried if needed.
             playSong(matchedSong, state.currentIndex, bestNextQuality, false, true);
         } else {
-            // No untried source remains, move to the next recovery strategy.
-            state.currentStepIndex++;
+            const nextQuality = steps[currentStepIndex - 1] === 'degrade' &&
+                state.triedPlatforms.some(source => source !== original.source) &&
+                window.QualityManager.getNextLowerQuality(state.currentQuality);
+            if (nextQuality) startAlternateTier(nextQuality);
+            else state.currentStepIndex++;
             await runRecoveryFlow(error, effectiveResumeTime, state);
         }
     } else if (currentStep === 'skip_next') {
@@ -10576,6 +10408,7 @@ async function runRecoveryFlow(error, savedResumeTime, state = currentRecoverySt
 }
 
 async function playSong(song, index, forceQuality = null, noPlay = false, isRetry = false, shouldAddToDefault = null, preparedResult = null) {
+    if (forceQuality) forceQuality = window.QualityManager.capQuality(forceQuality);
     // 0. 扩展搜索源按需转源（优先国内 5 源，其次兜底本地 NAS 曲库）
     if (!isRetry && window.ExtendedSearch?.isExtendedNonPlayable?.(song)) {
         const origLabel = getSourceName(song._discoverSource || song.source);
@@ -10658,7 +10491,7 @@ async function playSong(song, index, forceQuality = null, noPlay = false, isRetr
             }
         }
 
-        const startQuality = forceQuality || window.QualityManager.getBestQuality(song, settings.preferredQuality || 'flac');
+        const startQuality = forceQuality || window.QualityManager.capQuality(settings.preferredQuality || 'flac');
 
         currentRecoveryState = {
             originalSong: song,
@@ -10761,7 +10594,7 @@ async function playSong(song, index, forceQuality = null, noPlay = false, isRetr
 
     // 提前检查预读缓存，以便淡出逻辑使用
     if (!targetQuality && !isRetry) {
-        prefetchQuality = window.QualityManager.getBestQuality(song, settings.preferredQuality || 'flac');
+        prefetchQuality = window.QualityManager.capQuality(settings.preferredQuality || 'flac');
         urlResult = prefetchManager.get(song, prefetchQuality);
         prefetchedResult = urlResult;
         if (urlResult) {
@@ -10811,7 +10644,7 @@ async function playSong(song, index, forceQuality = null, noPlay = false, isRetr
         // 1. 智能音质选择与 URL 解析
         if (!urlResult) {
             if (!targetQuality) {
-                targetQuality = window.QualityManager.getBestQuality(song, settings.preferredQuality || 'flac');
+                targetQuality = window.QualityManager.capQuality(settings.preferredQuality || 'flac');
             }
             setPlayerStatus('正在获取播放链接', null, true);
             const skipPlaybackCache = !!prefetchedResult || (playbackOptions.excludedFiles?.size || 0) >= 8;
@@ -10934,7 +10767,7 @@ async function playSong(song, index, forceQuality = null, noPlay = false, isRetr
                 return;
             }
             if (['normal', 'cache'].includes(urlResult.sourceType)) {
-                try { localStorage.removeItem(`lx_url_${cleanSongData(playbackSong).id}_${currentQuality || targetQuality}`); } catch (_) { }
+                try { localStorage.removeItem(`lx_url_v82_${cleanSongData(playbackSong).id}_${currentQuality || targetQuality}`); } catch (_) { }
             }
             void runRecoveryFlow(mediaError, savedTime, currentRecoveryState, urlResult);
         };

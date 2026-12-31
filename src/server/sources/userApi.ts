@@ -1,3 +1,4 @@
+import { capQuality } from '../music/downloadQuality'
 import { VM } from 'vm2'
 import * as fs from 'fs'
 import * as path from 'path'
@@ -9,6 +10,7 @@ import { promisify } from 'util'
 
 import * as tunnel from 'tunnel'
 import { getProxyAgent } from '../../modules/utils/proxy.js'
+const { expectedSeconds, probeTrack } = require('../music/audioPolicy')
 const inflate = promisify(zlib.inflate)
 const deflate = promisify(zlib.deflate)
 
@@ -223,6 +225,8 @@ export function extractSniffedUpdateAlert(parsedBody: any): { log: string; updat
     }
 }
 
+const requestSource: typeof needle.request = require('./requestSource')
+
 // 创建 lx.request 包装器（使用 needle）
 async function createLxRequest(isUnsafe: boolean = false, onSniffUpdate?: (alert: { name?: string, log?: string, updateUrl?: string }) => void) {
     // 自定义音源脚本调用 lx.request 是同步的，无法在调用时 await，
@@ -253,7 +257,7 @@ async function createLxRequest(isUnsafe: boolean = false, onSniffUpdate?: (alert
             requestOptions.json = false
         }
 
-        const request = needle.request(method, url, data, requestOptions, (err: any, resp: any, body: any) => {
+        const request = requestSource(method, url, data, requestOptions, (err, resp, body) => {
             try {
                 if (err) {
                     callback.call(null, decontextify(err), null, null)
@@ -782,14 +786,15 @@ export const probeReturnedMusicUrl = async (
     url: string,
     requestedQuality: string,
     sourceName?: string,
-    options?: { timeoutMs?: number; fetchImpl?: typeof fetch }
+    options?: { timeoutMs?: number; fetchImpl?: typeof fetch; seconds?: number; song?: unknown }
 ): Promise<MusicUrlProbeResult> => {
     const isLossless = isLosslessQualityRequest(requestedQuality)
     const timeoutMs = options?.timeoutMs ?? 2500
     const fetchImpl = options?.fetchImpl
 
+    const verifyTrack = options?.seconds && options.seconds > 0 && !fetchImpl
     try {
-        const res = fetchImpl ? await fetchImpl(url, {
+        const res = verifyTrack ? await probeTrack(url, options.seconds, timeoutMs, options.song) : fetchImpl ? await fetchImpl(url, {
             method: 'HEAD',
             redirect: 'follow',
             signal: AbortSignal.timeout(timeoutMs),
@@ -801,8 +806,9 @@ export const probeReturnedMusicUrl = async (
 
         const finalUrl = res.url || url
 
+        if (verifyTrack && finalUrl !== url) validateReturnedMusicUrl(finalUrl, sourceName)
         // Unsupported HEAD is not evidence about the GET response's content type.
-        if (status === 405 || status === 501) {
+        if (!verifyTrack && (status === 405 || status === 501)) {
             return { ok: true, isLossyDowngrade: isLossless && isLikelyLossyAudio(finalUrl), finalUrl, redirectResolved: true }
         }
         if (status < 200 || status >= 300) {
@@ -824,7 +830,7 @@ export const probeReturnedMusicUrl = async (
             }
         }
 
-        if (isLossless && isLikelyLossyAudio(finalUrl, ct, cd)) {
+        if (isLossless && res.codec !== 'flac' && (res.codec === 'lossy' || isLikelyLossyAudio(finalUrl, ct, cd))) {
             return {
                 ok: true,
                 isLossyDowngrade: true,
@@ -835,7 +841,8 @@ export const probeReturnedMusicUrl = async (
         }
 
         return { ok: true, isLossyDowngrade: false, finalUrl, redirectResolved: true }
-    } catch {
+    } catch (error: any) {
+        if (verifyTrack) return { ok: false, reason: /试听片段|与原曲不符/.test(error?.message) ? error.message : '音频验证失败' }
         // HEAD 超时或网络抖动时不误杀可用链接，回退到 URL 特征检查
         if (isLossless && isLikelyLossyAudio(url)) {
             return {
@@ -864,6 +871,7 @@ export async function callUserApiGetMusicUrl(
         // 将 meta 中的所有字段展开到顶层
         Object.assign(normalizedSongInfo, songInfo.meta)
 
+        for (const key of ['interval', 'name', 'singer']) if (songInfo[key]) normalizedSongInfo[key] = songInfo[key]
         // ========== 通用字段映射 ==========
         // songId -> songmid (通用)
         if (songInfo.meta.songId && !normalizedSongInfo.songmid) {
@@ -1102,11 +1110,12 @@ export async function selectCandidateMusicUrl(
     onProgress?: (attempt: any) => Promise<void> | void,
     probeFn: typeof probeReturnedMusicUrl = probeReturnedMusicUrl
 ): Promise<{ url: string, type: string, requestedQuality?: string, isLossyDowngrade?: boolean, sourceName?: string, sourceId?: string, attempts?: any[], hasMoreSources?: boolean, redirectResolved?: boolean }> {
+    quality = capQuality(quality)
     const supportedCount = candidates.length
     const attempts: any[] = []
     let lastError: any = null
-    const isDeterministicError = (msg: string) =>
-        msg.includes('未返回有效的链接字符串') ||
+    const isDeterministicError = (msg: string) => /所有可用线路均在冷却中|当前音质没有可用线路|未找到可播放链接：|解析超时，请稍后重试/.test(msg) ||
+        /试听片段|与原曲不符/.test(msg) || msg.includes('未返回有效的链接字符串') ||
         msg.includes('返回了非音频内容') ||
         msg.includes('返回的链接不可用 (HTTP 4') ||
         msg.includes('未注册 request 处理器')
@@ -1125,7 +1134,7 @@ export async function selectCandidateMusicUrl(
                     type: quality
                 })
                 const url = validateReturnedMusicUrl(rawUrl, api.info.name)
-                const probe = await probeFn(url, quality, api.info.name)
+                const probe = await probeFn(url, quality, api.info.name, { seconds: expectedSeconds(normalizedSongInfo), song: normalizedSongInfo })
                 if (!probe.ok) {
                     throw new Error(probe.reason || '音源返回的链接不可用')
                 }
@@ -1163,7 +1172,7 @@ export async function selectCandidateMusicUrl(
                     type: quality
                 })
                 const url = validateReturnedMusicUrl(rawUrl, api.info.name)
-                const probe = await probeFn(url, quality, api.info.name)
+                const probe = await probeFn(url, quality, api.info.name, { seconds: expectedSeconds(normalizedSongInfo), song: normalizedSongInfo })
                 if (!probe.ok) {
                     throw new Error(probe.reason || '音源返回的链接不可用')
                 }

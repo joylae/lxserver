@@ -799,7 +799,12 @@ async function downloadOne(row: any, cl: OpenListClient, mode: SyncMode, metadat
       metadata = manifest?.cache.find(item => item.user === row.user && item.folder === row.folder_type && row.remote_path === prefix + item.relative)
     }
     fs.mkdirSync(path.dirname(row.local_path), { recursive: true })
-    await cl.download(row.remote_path, row.local_path, undefined, undefined, metadata?.hash)
+    const original = metadata?.metadata || row.cache_metadata
+    const song = original && isAudio(row.local_path) ? JSON.parse(original) : null
+    await cl.download(row.remote_path, row.local_path, undefined, song ? tempPath => {
+      if (!require('../music/audioPolicy').validFile(tempPath, song))
+        throw new Error('OpenList 音频与原曲不符')
+    } : undefined, metadata?.hash)
     const info = await cl.getFileInfo(row.remote_path)
     upsertLocalFile({ user: row.user, source: row.source, folderType: row.folder_type, localPath: row.local_path })
     const isAud = isAudio(row.local_path)
@@ -944,6 +949,7 @@ export async function tryRestoreFromOpenlist(
   baseName: string,
   quality: string,
   signal?: AbortSignal,
+  song?: any,
 ): Promise<{ size: number } | null> {
   const dbUser = normalizeUser(user)
   const cfg = getConfig()
@@ -959,7 +965,10 @@ export async function tryRestoreFromOpenlist(
     // 自定义目标目录不应复用另一目录的索引或附件绝对路径。
     if (path.resolve(finalPath) !== path.resolve(row.local_path)) return null
     fs.mkdirSync(path.dirname(finalPath), { recursive: true })
-    await cl.download(row.remote_path, finalPath, signal, undefined, row.local_hash || undefined)
+    await cl.download(row.remote_path, finalPath, signal, tempPath => {
+      if (signal?.aborted || !song || !require('../music/audioPolicy').validFile(tempPath, song))
+        throw new Error('OpenList 音频与原曲不符')
+    }, row.local_hash || undefined)
     if (signal?.aborted) return null
     upsertLocalFile({ user: dbUser, source: row.source, folderType, localPath: finalPath })
     registerDownloadedCache(dbUser, folderType, finalPath)
@@ -1444,8 +1453,7 @@ export function registerFileCacheSyncHook(): void {
     onFileCached(info.user, info.folderType, info.localPath, info.meta)
   })
   // 以下为 fileCache 反向调用的统一出口，避免 fileCache 直接 import openlist 模块
-  lx.cacheRestoreResolver = (user: string, folderType: 'cache' | 'music', dir: string, baseName: string, quality: string, signal?: AbortSignal) =>
-    tryRestoreFromOpenlist(user, folderType, dir, baseName, quality, signal)
+  lx.cacheRestoreResolver = tryRestoreFromOpenlist
   lx.softDeleteLocalFileByPath = (localPath: string) => { if (getConfig().enable) softDeleteLocalFileByPath(localPath) }
   lx.getActiveBackupLocalPaths = () => {
     const cfg = getConfig()

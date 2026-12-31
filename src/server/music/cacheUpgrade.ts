@@ -84,8 +84,9 @@ export function hasExactUpgradeCopy(song: any, quality: string, username: string
         if (!entry?.filename || entry.source !== song.source || entry.audioContainer === 'encrypted' ||
             !isSameUpgradeTier(entry.quality, quality)) continue
         try {
-          const file = fs.lstatSync(resolveContainedPath(getCacheDir(username, folder === 'music', location, false), entry.filename))
-          if (file.isFile() && file.size > 0 && (!entry.size || entry.size === file.size)) return true
+          const path = resolveContainedPath(getCacheDir(username, folder === 'music', location, false), entry.filename)
+          const file = fs.lstatSync(path)
+          if (file.isFile() && file.size > 0 && (!entry.size || entry.size === file.size) && require('./audioPolicy').validFile(path, song, file)) return true
         } catch { /* Missing/unreadable entries are not hits. */ }
       }
     }
@@ -150,7 +151,8 @@ export async function downloadCacheUpgrade(song: any, url: string, requestedQual
   if (!canUpgradeForAccount(username) || !validateUpgradeInput(song, requestedQuality) || isCloudRestoreRunning()) {
     throw new Error('Cache upgrade is unavailable for this account, track or quality')
   }
-  if (hasExactUpgradeCopy(song, requestedQuality, username)) return 'exists'
+  if (hasExactUpgradeCopy(song, requestedQuality, username) ||
+    await require('./playbackCacheSelection').hasRecording(song, requestedQuality, username)) return 'exists'
   const location = getUserCacheLocation(username)
   const cacheDir = path.resolve(getCacheDir(username, false, location))
   const directoryStat = fs.lstatSync(cacheDir)
@@ -201,12 +203,14 @@ export async function downloadCacheUpgrade(song: any, url: string, requestedQual
       const expectedDuration = parseDurationSeconds(metadata.interval)
       if (!format || !isSameUpgradeTier(format.quality, requestedQuality) ||
           (!flac && format.bitrate < (requestedQuality === '320k' ? 300 : 185)) ||
-          Math.abs(expectedDuration - format.seconds) > Math.min(3, Math.max(0.6, 0.04 * expectedDuration))) {
+        !require('../integrations/recording').matchingDuration(expectedDuration, format.seconds) || !require('./audioPolicy').validFile(temporary, metadata)) {
         throw new Error('Media quality, completeness or duration could not be verified')
       }
       if (!(await hasRoom(root, received))) throw new Error('Cache upgrade would exceed available space')
       if (process.platform !== 'win32') await handle.sync()
 
+      if (await require('./playbackCacheSelection').hasRecording(song, requestedQuality, username))
+        return 'exists'
       // Commit synchronously after the final abort/location/identity checks. Never rename over an earlier file.
       signal.throwIfAborted()
       const current = fs.lstatSync(cacheDir)

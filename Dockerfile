@@ -1,6 +1,6 @@
 FROM node:22-alpine AS base
 
-FROM --platform=$BUILDPLATFORM node:22-alpine AS builder
+FROM base AS builder
 WORKDIR /source-code
 RUN apk add --no-cache chromaprint || true
 COPY package.json package-lock.json ./
@@ -17,9 +17,8 @@ RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 FROM base AS final
 WORKDIR /server
 
-# 安装运行时依赖（chromaprint）并校验 Node >= 22.13（OpenList 备份依赖 node:sqlite），合并为单层减少镜像层数；
-# ffmpeg 不默认打入镜像以保持轻量，开启 Subsonic 服务端转码后会自动下载至 /server/data/bin/ffmpeg 并持久化
-RUN (apk add --no-cache chromaprint || echo "chromaprint apk not found, will use bundled binary") \
+RUN apk add --no-cache ffmpeg \
+  && (apk add --no-cache chromaprint || echo "chromaprint apk not found, will use bundled binary") \
   && (node -e "const v=process.versions.node.split('.').map(Number); process.exit((v[0]>22||(v[0]===22&&v[1]>=13))?0:1)" \
       || { echo 'node >= 22.13 required for OpenList backup (node:sqlite)'; exit 1; })
 
@@ -27,6 +26,8 @@ COPY --from=deps /deps/node_modules ./node_modules
 COPY --from=builder /source-code/server ./server
 COPY --from=builder /source-code/public ./public
 COPY --from=builder /source-code/config.js /source-code/index.js /source-code/package.json ./
+
+COPY test/fork ./test/fork
 
 VOLUME /server/data
 EXPOSE 9527

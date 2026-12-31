@@ -3,13 +3,14 @@
   "version": "2.2.2",
   "private": true,
   "scripts": {
-    "prebuild": "npm run build:css && npm run build:files && node scripts/download-binary.js && node scripts/update-build-hash.js",
+    "prebuild": "npm run build:css && npm run build:files && npm run build:merge && node scripts/download-binary.js && node scripts/update-build-hash.js",
     "build": "rimraf server && tsc --project tsconfig.json && tsc-alias -p tsconfig.json",
+    "pretest": "npm run build:merge",
     "test": "node --test \"test/**/*.test.cjs\" && npm run test:unit",
     "test:unit": "tsx --test \"test/**/*.test.ts\"",
-    "prestart": "node scripts/download-binary.js && node scripts/update-build-hash.js",
+    "prestart": "npm run build:merge && node scripts/download-binary.js && node scripts/update-build-hash.js",
     "start": "node ./index.js",
-    "predev": "node scripts/update-build-hash.js",
+    "predev": "npm run build:merge && node scripts/update-build-hash.js",
     "dev": "nodemon",
     "predev1": "node scripts/update-build-hash.js",
     "dev1": "nodemon --exec \"tsx --inspect=127.0.0.1:9301 ./src/index.ts\"",
@@ -21,6 +22,7 @@
     "electron:dist": "npm run electron:build && electron-builder",
     "prepare": "husky || true",
     "build:css": "npx @tailwindcss/cli -i scripts/player-tailwind.css -o public/music/css/utilities.css --minify",
+    "build:merge": "esbuild scripts/song_merge.js --bundle --outfile=public/music/js/library/song_merge.js",
     "build:files": "node scripts/build-filemanager.mjs"
   },
   "engines": {

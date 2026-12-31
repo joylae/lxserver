@@ -458,7 +458,7 @@ function getSelectableQualityOrder(song = null) {
         return window.QualityManager.getSelectableQualities(song);
     }
     return window.QualityManager?.QUALITY_ORDER_LOW_TO_HIGH ||
-        (window.QualityManager?.QUALITY_PRIORITY ? [...window.QualityManager.QUALITY_PRIORITY].reverse() : ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master']);
+        (window.QualityManager?.QUALITY_PRIORITY ? [...window.QualityManager.QUALITY_PRIORITY].reverse() : ['128k', '320k', 'flac']);
 }
 
 async function requestListSongRemoval(listId, songIds) {

@@ -1,3 +1,4 @@
+import { MAX_DURATION_DELTA, recordingSignature, durationSeconds, matchingDuration, sameVersion } from '../integrations/recording'
 import fs from 'node:fs'
 import path from 'node:path'
 import { resolveContainedPathAsync } from '../auth/security'
@@ -32,9 +33,6 @@ const sameTierQualities = (quality: string): string[] =>
 
 const MAX_MEMBERS = 8
 const MAX_TITLE_MATCHES = 32
-const MAX_DURATION_DELTA = 3
-// Limit bucket arithmetic to sane finite integers, even on malformed requests.
-const MAX_DURATION_SECONDS = 7 * 24 * 60 * 60
 const playableExtensions = new Set(['.mp3', '.flac', '.m4a', '.ogg', '.wav', '.aac', '.opus'])
 const profile = (quality: string) => quality === 'flac24bit' ? 'hires' : quality
 const rank = (quality: string) => DOWNLOAD_QUALITY_PRIORITY.findIndex(tier => tier === profile(quality))
@@ -42,6 +40,7 @@ const spatial = (quality: string) => quality === 'atmos' || quality === 'atmos_p
 
 type SongKey = { id: string; source: string; signature: string | null; seconds: number }
 type PlaybackHit = {
+  path?: string
   exists: true
   url: string
   filename: string
@@ -55,29 +54,6 @@ type PlaybackHit = {
 }
 type PlaybackSelection = PlaybackHit | { exists: false }
 
-const fold = (text: string) => text.normalize('NFKC').toLowerCase()
-const compact = (text: string) => fold(text).replace(/[\s·・,，.。!！?？:：;；'"‘’“”《》<>【】[\]()（）\-_/\\]/g, '')
-const recordingSignature = (name: unknown, singer: unknown) => {
-  if (typeof name !== 'string' || typeof singer !== 'string' || name.length > 512 || singer.length > 512) return null
-  const title = compact(name)
-  const artists = [...new Set(fold(singer).replace(/[（(\[【].*?[）)\]】]/g, ' ')
-    .split(/[、,，/&／|;；]+| feat\.? | ft\.? /).map(compact).filter(Boolean))].sort()
-  return title && artists.length ? JSON.stringify([title, artists]) : null
-}
-
-const durationSeconds = (interval: unknown) => {
-  const bounded = (seconds: number) => seconds > 0 && seconds <= MAX_DURATION_SECONDS ? seconds : 0
-  if (typeof interval === 'number') return bounded(interval)
-  if (typeof interval !== 'string' || interval.length > 40) return 0
-  const text = interval.trim()
-  if (/^\d+(?:\.\d+)?$/.test(text)) return bounded(Number(text))
-  const parts = text.split(':')
-  if (parts.length < 2 || parts.length > 3 || !/^\d+$/.test(parts[0]) ||
-      !parts.slice(1).every((part, i) => (i === parts.length - 2 ? /^\d{1,2}(?:\.\d+)?$/ : /^\d{1,2}$/).test(part) && Number(part) < 60)) return 0
-  return bounded(parts.reduce((total, part) => total * 60 + Number(part), 0))
-}
-
-const matchingDuration = (a: number, b: number) => a > 0 && b > 0 && Math.abs(a - b) <= MAX_DURATION_DELTA
 
 const readRequest = (input: unknown) => {
   if (!input || typeof input !== 'object') throw new TypeError('Invalid cache selection request')
@@ -103,7 +79,7 @@ const readRequest = (input: unknown) => {
     return { id: normalizeSongId({ id: idText, source: song.source }), source: song.source,
       signature: recordingSignature(song.name, song.singer), seconds: durationSeconds(song.interval) }
   })
-  return { songs, quality: body.quality, exact: body.exactQuality === true, allowCrossSource: body.allowCrossSource !== false,
+  return { songs, original: body.songs[0], quality: body.quality, exact: body.exactQuality === true, allowCrossSource: body.allowCrossSource !== false,
     excluded: parsePlaybackExclusions((body.excludeFiles || []) as string[]) }
 }
 
@@ -127,9 +103,7 @@ const getView = (index: ReadonlyMap<string, CacheItem>, revision: number) => {
     let ids = view.byId.get(id)
     if (!ids) view.byId.set(id, ids = [])
     ids.push(item)
-    // Read-through offer metadata alone does not establish a cross-catalog
-    // recording match; replay is limited to the exact ID that was resolved.
-    if (item.readThrough) continue
+    // Client-supplied read-through metadata is only a lookup hint. Verify embedded tags before cross-ID use.
     const signature = recordingSignature(item.name, item.singer)
     const seconds = durationSeconds(item.interval)
     if (!signature || !seconds) continue
@@ -168,8 +142,8 @@ const customItemToCacheItem = (item: CustomCacheItem): CacheItem | null => {
   }
 }
 
-export async function selectPlaybackCache(input: unknown, username: string): Promise<PlaybackSelection> {
-  const { songs, quality, exact, allowCrossSource, excluded } = readRequest(input)
+export async function selectPlaybackCache(input: unknown, username: string, includePath = false): Promise<PlaybackSelection> {
+  const { songs, original, quality, exact, allowCrossSource, excluded } = readRequest(input)
   const [primary] = songs
   const scope = username === 'default' || !username ? '_open' : username
   const wanted = profile(quality)
@@ -186,19 +160,22 @@ export async function selectPlaybackCache(input: unknown, username: string): Pro
     const storedSeconds = durationSeconds(item.interval)
     if (primary.seconds > 60 && ((storedSeconds > 0 && (storedSeconds < 60 || storedSeconds < primary.seconds * 0.5)) ||
         (item.size && item.size < 750 * 1024 && primary.seconds > 120 && item.quality === '128k'))) return
-    if (crossId && (item.readThrough || recordingSignature(item.name, item.singer) !== primary.signature ||
+    if (crossId && (recordingSignature(item.name, item.singer) !== primary.signature ||
         !matchingDuration(primary.seconds, storedSeconds))) return
     return { item, directory, folder, memberIndex, crossId, order: actualRank }
   }
 
   const verifyFile = async ({ item, directory, folder, memberIndex, crossId }: Candidate): Promise<PlaybackHit | undefined> => {
     try {
-      const stat = await fs.promises.stat(await resolveContainedPathAsync(directory, item.filename))
+      const path = await resolveContainedPathAsync(directory, item.filename)
+      const stat = await fs.promises.stat(path)
       if (!stat.isFile() || stat.size <= 0 || (item.size > 0 && stat.size < item.size)) return
+      if (crossId && !sameVersion(original, item)) return
+      if (!require('./audioPolicy').validFile(path, primary.seconds ? original : item, stat, crossId && item.readThrough)) return
       const url = folder === 'custom'
         ? `/api/music/custom/file?filename=${encodeURIComponent(item.filename)}&user=${encodeURIComponent(scope)}`
         : `/api/music/cache/file?user=${encodeURIComponent(scope)}&filename=${encodeURIComponent(item.filename)}&folder=${folder}`
-      return { exists: true, url, filename: item.filename, quality: item.quality, folder, memberIndex,
+      return { exists: true, ...(includePath === true ? { path } : {}), url, filename: item.filename, quality: item.quality, folder, memberIndex,
         ...(crossId ? { isCollision: true, interval: item.interval, collisionSource: item.source, collisionSongmid: item.songmid } : {}) }
     } catch { /* Missing/stale files are simply ineligible. */ }
   }
@@ -272,7 +249,7 @@ export async function selectPlaybackCache(input: unknown, username: string): Pro
       for (let k = Math.floor(primary.seconds - MAX_DURATION_DELTA); k <= Math.floor(primary.seconds + MAX_DURATION_DELTA); ++k) {
         if (view.truncatedBuckets.has(JSON.stringify([primary.signature, k]))) { overflow = true; break }
         for (const item of buckets?.get(k) || []) {
-          if (item.source === primary.source || !matchingDuration(primary.seconds, durationSeconds(item.interval))) continue
+          if (knownMembers.has(memberKey(item)) || !matchingDuration(primary.seconds, durationSeconds(item.interval))) continue
           let ids = seenBySource.get(item.source)
           if (!ids) seenBySource.set(item.source, ids = new Set())
           ids.add(item.id)
@@ -297,4 +274,34 @@ export async function selectPlaybackCache(input: unknown, username: string): Pro
     if (hit) return hit
   }
   return { exists: false }
+}
+
+export const selectWebCache = async (input: { quality: string }, username: string) => {
+  const hit = await selectPlaybackCache(input, username)
+  if (input.quality === 'flac' || (hit.exists && hit.quality === input.quality)) return hit
+  const higher = DOWNLOAD_QUALITY_PRIORITY.slice(0, rank(input.quality))
+  for (const quality of higher) {
+    const copy = await selectPlaybackCache({ ...input, quality, exactQuality: true }, username)
+    if (copy.exists) return { ...copy, quality: input.quality, url: copy.url + '&playKbps=' + parseInt(input.quality, 10) }
+  }
+  return hit
+}
+
+export const selectRecording = async (song: unknown, qualities: string[], username: string, allowCrossSource = true) => {
+  for (const quality of qualities) {
+    if (rank(quality) < 0) continue
+    try {
+      const hit = await selectPlaybackCache({ songs: [song], quality, exactQuality: true, allowCrossSource }, username, true)
+      if (hit.exists) return hit
+    } catch (err) {
+      if (err instanceof TypeError) break
+      throw err
+    }
+  }
+  return null
+}
+
+export const hasRecording = (song: unknown, quality: string, username: string) => {
+  const tiers = DOWNLOAD_QUALITY_PRIORITY.slice(0, rank(quality) + 1)
+  return selectRecording(song, tiers, username)
 }

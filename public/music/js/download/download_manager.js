@@ -147,12 +147,21 @@ class DownloadManager {
         this.serverQueueSyncGeneration = (this.serverQueueSyncGeneration || 0) + 1;
         try {
             const headers = this.getServerQueueHeaders();
+            const settings = window.settings || {};
+            const resolvePolicy = {
+                sourceFallbackMode: settings.enableAutoSwitchSource === false ? 'original_only' : 'preferred_order',
+                preferredFallbackSources: getMergeSourcePriority(),
+                allowQualityFallback: settings.enableAutoDegradeQuality !== false,
+                autoSwitchCustom: settings.enableAutoSwitchApiSource !== false,
+                fallbackPriority: settings.playbackErrorPriority?.split(',')[0] === 'quality' ? 'source_first' : 'quality_first'
+            };
             const payload = {
                 concurrency: this.maxConcurrent,
                 tasks: tasks.map(task => ({
                     id: task.id,
                     songInfo: this.getSongInfoForServer(task.song),
                     quality: task.quality,
+                    resolvePolicy,
                     enableOnlyDownloadMode: window.settings?.enableOnlyDownloadMode || false,
                     cacheLyric: window.settings?.enableServerLyricCache !== false,
                     embedLyric: !!(window.settings?.embedLyricToFile ?? true)
@@ -743,7 +752,7 @@ class DownloadManager {
             // _serverFile 是前端定位服务器文件用的私有字段，不提交给服务端、也不入本地任务存储
             const { _serverFile, ...cleanSong } = song;
             const targetPref = cleanSong.explicitQuality || window.settings?.preferredQuality || cleanSong.quality || 'flac';
-            const quality = cleanSong.explicitQuality || (window.QualityManager ? window.QualityManager.getBestQuality(cleanSong, targetPref) : targetPref);
+            const quality = window.QualityManager?.capQuality(targetPref) || targetPref;
             const cacheResult = await checkServerCache(cleanSong, quality, true);
             return { song: cleanSong, quality, cacheResult };
         });
@@ -861,7 +870,7 @@ class DownloadManager {
             const downloadResolver = await this.waitForDownloadResolver();
 
             // 1. Resolve URL
-            const requestedQuality = task.requestedQuality || task.quality || (window.QualityManager ? window.QualityManager.getBestQuality(task.song, window.settings?.preferredQuality || 'flac') : 'flac');
+            const requestedQuality = task.requestedQuality || task.quality || window.settings?.preferredQuality || 'flac';
             const requestedSource = task.song?.source || '';
             task.quality = requestedQuality;
             task.requestedQuality = task.requestedQuality || requestedQuality;
@@ -930,7 +939,7 @@ class DownloadManager {
 
         try {
             // 1. Resolve URL and Quality
-            const quality = task.requestedQuality || task.quality || (window.QualityManager ? window.QualityManager.getBestQuality(task.song, window.settings?.preferredQuality || 'flac') : 'flac');
+            const quality = task.requestedQuality || task.quality || window.settings?.preferredQuality || 'flac';
             task.quality = quality;
             task.requestedQuality = task.requestedQuality || quality;
             this.renderTask(task);

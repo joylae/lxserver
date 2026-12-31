@@ -1,3 +1,5 @@
+import { capQuality } from '../music/downloadQuality'
+import type { ServerSongResolvePolicy } from '../server'
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
@@ -15,6 +17,7 @@ export interface ServerDownloadTask {
   quality: string
   requestedQuality: string
   cacheUpgrade?: true
+  resolvePolicy?: ServerSongResolvePolicy
   enableAutoSwitchApiSource?: boolean
   status: ServerDownloadStatus
   progress: number
@@ -34,6 +37,7 @@ interface QueueInput {
   cacheUpgrade?: boolean
   songInfo: any
   quality?: string
+  resolvePolicy?: ServerSongResolvePolicy
   enableAutoSwitchApiSource?: boolean
   enableOnlyDownloadMode?: boolean
   cacheLyric?: boolean
@@ -60,6 +64,16 @@ const MAX_UPGRADE_HISTORY = 128
 const UPGRADE_RETRY_MS = 10 * 60_000
 const MAX_UPGRADE_AGE_MS = 30 * 60_000
 let activeUpgrade: string | undefined
+function queuePolicy(policy?: ServerSongResolvePolicy): ServerSongResolvePolicy | undefined {
+  if (!policy) return undefined
+  return {
+    sourceFallbackMode: policy.sourceFallbackMode === 'original_only' || policy.sourceFallbackMode === 'preferred_order' ? policy.sourceFallbackMode : 'auto',
+    preferredFallbackSources: Array.isArray(policy.preferredFallbackSources) ? policy.preferredFallbackSources.filter(s => typeof s === 'string') : [],
+    allowQualityFallback: policy.allowQualityFallback !== false,
+    autoSwitchCustom: policy.autoSwitchCustom !== false,
+    fallbackPriority: policy.fallbackPriority === 'source_first' ? 'source_first' : 'quality_first'
+  }
+}
 const tasks = new Map<string, ServerDownloadTask>()
 const controllers = new Map<string, AbortController>()
 const concurrencyByUser = new Map<string, number>()
@@ -150,7 +164,7 @@ const loadTasks = () => {
       const savedStatus = validStatuses.has(raw.status) ? raw.status as ServerDownloadStatus : 'waiting'
       const status: ServerDownloadStatus = savedStatus === 'downloading' || savedStatus === 'tagging' ? 'waiting' : savedStatus
       const quality = String(raw.quality || raw.requestedQuality || '320k')
-      const requestedQuality = String(raw.requestedQuality || quality)
+      const requestedQuality = capQuality(raw.requestedQuality || quality)
       const isUpgrade = raw.cacheUpgrade === true
       const songInfo = isUpgrade ? cacheUpgrade.sanitizeCacheUpgradeSong(raw.songInfo) : raw.songInfo
       const now = Date.now()
@@ -160,7 +174,7 @@ const loadTasks = () => {
       const id = isUpgrade ? upgradeId(raw.username, songInfo, requestedQuality) : sanitizeId(raw.id)
       const task: ServerDownloadTask = {
         id,
-        ...(isUpgrade ? { cacheUpgrade: true as const, enableAutoSwitchApiSource: raw.enableAutoSwitchApiSource !== false } : {}),
+        ...(isUpgrade ? { cacheUpgrade: true, enableAutoSwitchApiSource: raw.enableAutoSwitchApiSource !== false } : { resolvePolicy: queuePolicy(raw.resolvePolicy) }),
         username: String(raw.username),
         songKey: String(raw.songKey || `${fileCache.normalizeSongId(songInfo)}_${requestedQuality}`),
         activeSongKey: status === 'waiting' ? undefined : raw.activeSongKey ? String(raw.activeSongKey) : undefined,
@@ -260,17 +274,18 @@ const runTask = async (task: ServerDownloadTask) => {
       task.received = Number(progress?.received || task.total)
       return
     }
-    task.songInfo = resolved.songInfo || task.songInfo
-    task.quality = resolved.quality || task.requestedQuality
-    task.activeSongKey = fileCache.normalizeSongId(task.songInfo) + '_' + task.quality
-    task.updatedAt = Date.now()
-    scheduleSave()
-
-    await fileCache.downloadAndCache(task.songInfo, resolved.url, task.quality, task.username, controller.signal,
-      task.enableOnlyDownloadMode, task.cacheLyric, task.embedLyric, {
-      requestedSource: resolved.requestedSource,
-      downloadSource: resolved.downloadSource,
-      sourceName: resolved.sourceName,
+    await require('../music/resolveTrack').saveRecording(resolved, controller.signal, async (candidate: ResolveResult) => {
+      const track = candidate.songInfo || original
+      task.quality = candidate.quality || task.requestedQuality
+      task.activeSongKey = fileCache.normalizeSongId(track) + '_' + task.quality
+      task.updatedAt = Date.now()
+      scheduleSave()
+      await fileCache.downloadAndCache(track, candidate.url, task.quality, task.username, controller.signal, task.enableOnlyDownloadMode, task.cacheLyric, task.embedLyric, {
+        requestedSource: candidate.requestedSource,
+        downloadSource: candidate.downloadSource,
+        sourceName: candidate.sourceName,
+      })
+      task.songInfo = track
     })
 
     if (controller.signal.aborted) return
@@ -369,7 +384,7 @@ export const enqueue = (username: string, inputs: QueueInput[]) => {
   for (const input of inputs) {
     if (!input?.songInfo) continue
     const isUpgrade = input.cacheUpgrade === true
-    const quality = input.quality || '320k'
+    const quality = capQuality(input.quality || '320k')
     const id = isUpgrade ? upgradeId(username, input.songInfo, quality) : sanitizeId(input.id)
     const key = taskMapKey(username, id)
     const existing = tasks.get(key)
@@ -387,6 +402,8 @@ export const enqueue = (username: string, inputs: QueueInput[]) => {
       existing.quality = quality
       existing.requestedQuality = quality
       if (isUpgrade) existing.enableAutoSwitchApiSource = input.enableAutoSwitchApiSource !== false
+      else
+        existing.resolvePolicy = queuePolicy(input.resolvePolicy)
       existing.status = 'waiting'
       existing.progress = 0
       existing.total = 0
@@ -410,7 +427,7 @@ export const enqueue = (username: string, inputs: QueueInput[]) => {
     const now = Date.now()
     const task: ServerDownloadTask = {
       id, username,
-      ...(isUpgrade ? { cacheUpgrade: true as const, enableAutoSwitchApiSource: input.enableAutoSwitchApiSource !== false } : {}),
+      ...(isUpgrade ? { cacheUpgrade: true, enableAutoSwitchApiSource: input.enableAutoSwitchApiSource !== false } : { resolvePolicy: queuePolicy(input.resolvePolicy) }),
       songKey: fileCache.normalizeSongId(input.songInfo) + '_' + quality,
       songInfo: input.songInfo,
       quality,

@@ -4,16 +4,16 @@
  */
 
 // 音质优先级定义（从高到低）
-const QUALITY_PRIORITY = ['master', 'atmos_plus', 'atmos', 'hires', 'flac24bit', 'flac', '320k', '192k', '128k'];
+const QUALITY_PRIORITY = ['flac', '320k', '192k', '128k'];
 const QUALITY_ORDER_LOW_TO_HIGH = [...QUALITY_PRIORITY].reverse();
 
 // These platforms can resolve qualities that older saved playlist entries do not advertise.
 // The server still performs the final availability check and quality fallback per song.
 const PLATFORM_SELECTABLE_QUALITIES = {
-    tx: ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master'],
-    wy: ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'master'],
-    kw: ['128k', '320k', 'flac', 'flac24bit', 'hires'],
-    kg: ['128k', '320k', 'flac', 'flac24bit', 'hires'],
+    tx: ['128k', '320k', 'flac'],
+    wy: ['128k', '320k', 'flac'],
+    kw: ['128k', '320k', 'flac'],
+    kg: ['128k', '320k', 'flac'],
     mg: ['128k', '320k', 'flac']
 };
 
@@ -52,13 +52,11 @@ function getRawQualityData(songInfo) {
 }
 
 function sortQualitiesLowToHigh(qualities) {
-    return qualities.filter(Boolean).sort((a, b) => {
-        const aIndex = QUALITY_ORDER_LOW_TO_HIGH.indexOf(a);
-        const bIndex = QUALITY_ORDER_LOW_TO_HIGH.indexOf(b);
-        const aRank = aIndex === -1 ? QUALITY_ORDER_LOW_TO_HIGH.length : aIndex;
-        const bRank = bIndex === -1 ? QUALITY_ORDER_LOW_TO_HIGH.length : bIndex;
-        return aRank - bRank;
-    });
+    return QUALITY_ORDER_LOW_TO_HIGH.filter(quality => qualities.includes(quality));
+}
+
+function capQuality(quality) {
+    return QUALITY_PRIORITY.includes(quality) ? quality : 'flac';
 }
 
 function isQualityEntryAvailable(entry) {
@@ -111,21 +109,9 @@ function getBestQuality(songInfo, userPreference = '320k') {
         return '128k';
     }
 
-    const startIndex = QUALITY_PRIORITY.indexOf(userPreference);
-    if (startIndex === -1) {
-        console.warn(`[Quality] 无效的音质偏好: ${userPreference}`);
-        return availableQualities[0] || '128k';
-    }
-
-    for (let i = startIndex; i < QUALITY_PRIORITY.length; i++) {
-        const quality = QUALITY_PRIORITY[i];
-        const aliases = ['hires', 'flac24bit'];
-        const actual = availableQualities.includes(quality) ? quality
-            : aliases.includes(quality) ? aliases.find(alias => availableQualities.includes(alias)) : null;
-        if (actual) {
-            console.log(`[Quality] 选择音质: ${actual} (偏好: ${userPreference})`);
-            return actual;
-        }
+    const startIndex = QUALITY_PRIORITY.indexOf(capQuality(userPreference));
+    for (const quality of QUALITY_PRIORITY.slice(startIndex)) {
+        if (availableQualities.includes(quality)) return quality;
     }
 
     console.warn('[Quality] 无匹配音质，使用第一个可用:', availableQualities[0]);
@@ -163,6 +149,7 @@ function isQualityAvailable(songInfo, quality) {
 // 导出到全局
 window.QualityManager = {
     QUALITY_PRIORITY,
+    capQuality,
     QUALITY_ORDER_LOW_TO_HIGH,
     PLATFORM_SELECTABLE_QUALITIES,
     QUALITY_NAMES,

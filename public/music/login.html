@@ -5,14 +5,18 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>LX Music Web - 登录</title>
+    <meta name="apple-mobile-web-app-title" content="LX Music Web">
     <script src="/js/config.js"></script>
     <script>
         (function() {
             var name = (window.CONFIG && window.CONFIG['player.name']) || 'LX Music Web';
             document.title = name + ' - 登录';
+            document.querySelector('meta[name="apple-mobile-web-app-title"]').content = name;
         })();
     </script>
-    <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+    <link rel="icon" href="assets/player-192.png" type="image/png" sizes="192x192">
+    <link rel="apple-touch-icon" href="assets/player-180.png" sizes="180x180">
+    <link rel="manifest" href="manifest.json">
     <link rel="stylesheet" href="assets/fontawesome/css/all.min.css">
     <link rel="stylesheet" href="css/utilities.css">
     <style>

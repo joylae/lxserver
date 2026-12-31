@@ -1,10 +1,11 @@
+import { DOWNLOAD_QUALITY_PRIORITY } from '../music/downloadQuality'
 import crypto from 'node:crypto'
 import * as fileCache from '../music/fileCache'
 import * as customMusicManager from '../music/customMusicManager'
 
 const MAX_REMASTER_ATTEMPTS = 3
 const QUALITY_ORDER = ['128k', '192k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master'] as const
-const QUALITY_SET = new Set<string>(QUALITY_ORDER)
+const QUALITY_SET = new Set(DOWNLOAD_QUALITY_PRIORITY)
 
 type RemasterStatus = 'running' | 'completed' | 'cancelled' | 'error'
 type RemasterResultStatus = 'replaced' | 'downgraded' | 'skipped' | 'failed'
