@@ -244,6 +244,9 @@ export function upsertBackupFile(input: UpsertBackupInput): BackupFileRow {
       quality = excluded.quality,
       mode = excluded.mode,
       status = excluded.status,
+      error = NULL,
+      retry_count = 0,
+      cloud_missing_count = 0,
       updated_at = excluded.updated_at,
       deleted_at = NULL`)
   // 未显式传 name 时，用本地路径的文件名兜底，保证 pending/uploading 记录也能显示文件名（而非整条路径）
@@ -307,6 +310,29 @@ export function softDeleteBackupRow(id: number): void {
   db.prepare('UPDATE openlist_backup_files SET deleted_at = ?, status = ?, error = NULL, updated_at = ? WHERE id = ?')
     .run(now, 'deleted', now, id)
   bumpBackupDbRevision()
+}
+
+export function softDeleteAttachmentRow(id: number): void {
+  const db = getBackupDb()
+  const now = Date.now()
+  db.prepare('UPDATE openlist_backup_attachments SET deleted_at = ?, status = ?, error = NULL, updated_at = ? WHERE id = ?')
+    .run(now, 'deleted', now, id)
+}
+
+export function getBackupFilesStamp(): string {
+  const db = getBackupDb()
+  const row = db.prepare(
+    'SELECT COUNT(*) AS totalCount, COALESCE(MAX(updated_at), 0) AS latestUpdatedAt, COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END), 0) AS activeCount, COALESCE(SUM(COALESCE(cloud_missing_count, 0)), 0) AS cloudMissingSum FROM openlist_backup_files',
+  ).get() as { totalCount: number; latestUpdatedAt: number; activeCount: number; cloudMissingSum: number }
+  return `${backupDbRevision}|${row.totalCount}|${row.latestUpdatedAt}|${row.activeCount}|${row.cloudMissingSum}`
+}
+
+export function hasCompletedCacheUploads(user: string): boolean {
+  const db = getBackupDb()
+  const row = db.prepare(
+    "SELECT 1 AS ok FROM openlist_backup_files WHERE user = ? AND folder_type = 'cache' AND status = 'completed' AND deleted_at IS NULL LIMIT 1",
+  ).get(user) as { ok?: number } | undefined
+  return Boolean(row?.ok)
 }
 
 export function getBackupByLocalPath(user: string, folderType: string, localPath: string): BackupFileRow | null {

@@ -7,16 +7,28 @@ const MAX_DURATION_SECONDS = 7 * 24 * 60 * 60;
 const fold = value => toSimplified(value.normalize('NFKC').toLowerCase()).replaceAll('倫', '伦');
 const compact = text => text.replace(/[\s·・,，.。!！?？:：;；'"‘’“”《》<>【】[\]()（）\-_/\\]/g, '');
 
-function recordingSignature(name, singer) {
-    if (typeof name !== 'string' || typeof singer !== 'string' || name.length > 512 || singer.length > 512)
-        return null;
-    const title = compact(fold(name));
-    const names = fold(singer).split(/[、,，/&／|;；]+| feat\.? | ft\.? /).map(part => {
+function normalizedArtists(singer) {
+    if (typeof singer !== 'string' || singer.length > 512) return [];
+    return fold(singer).split(/[、,，/&／|;；]+| feat\.? | ft\.? /).map(part => {
         const plain = part.replace(/[(\[【](.*?)[)\]】]/g, (all, alias, offset) =>
             offset && artist(part.slice(0, offset)) === artist(alias) ? '' : all);
         const key = artist(compact(plain));
         return key === '贝瓦儿歌官方' ? '贝瓦儿歌' : key;
     }).filter(Boolean);
+}
+
+function primaryArtistKey(singer) {
+    const names = normalizedArtists(singer);
+    if (!names.length || names.some(s => /^(unknown(artist)?|未知歌手|群星|variousartists|lxmusic)$/.test(s)))
+        return '';
+    return names[0];
+}
+
+function recordingSignature(name, singer) {
+    if (typeof name !== 'string' || typeof singer !== 'string' || name.length > 512 || singer.length > 512)
+        return null;
+    const title = compact(fold(name));
+    const names = normalizedArtists(singer);
     if (!title || !names.length || names.some(s => /^(unknown(artist)?|未知歌手|群星|variousartists|lxmusic)$/.test(s)))
         return null;
     return JSON.stringify([title, [...new Set(names)].sort()]);
@@ -69,4 +81,4 @@ function matchScore(candidate, song) {
         (sameAlbum ? MAX_DURATION_DELTA + 1 : 0);
 }
 
-module.exports = { MAX_DURATION_DELTA, recordingSignature, durationSeconds, matchingDuration, sameVersion, sameSong, matchScore };
+module.exports = { MAX_DURATION_DELTA, recordingSignature, primaryArtistKey, durationSeconds, matchingDuration, sameVersion, sameSong, matchScore };

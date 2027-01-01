@@ -184,7 +184,7 @@ const autoLinkQueue = new AutoLinkQueue(() => path.join(global.lx.dataPath, 'run
 })
 import * as scheduler from './task/scheduler'
 import { getUpdatedListIds, removeUpdatedListId } from './task/networkListTask'
-import { setSongResolver, loadUserData, saveUserData, getSyncDownloadData, saveSyncDownloadData, getPinnedLeaderboards, savePinnedLeaderboards, getNamingPresets, saveNamingPresets, getPlatformTemplates, savePlatformTemplates, getQishuiProfile, saveQishuiProfile, getUserSyncProgress, triggerUserSync, cancelUserSync, getUserSyncStorageLocation, isUserSyncRunning, migrateSyncStorage, reorganizeSyncDownloadFiles } from './task/syncDownloadTask'
+import { setSongResolver, loadUserData, saveUserData, getSyncDownloadData, saveSyncDownloadData, getPinnedLeaderboards, savePinnedLeaderboards, getNamingPresets, saveNamingPresets, getPlatformTemplates, savePlatformTemplates, getQishuiProfile, saveQishuiProfile, getUserSyncProgress, triggerUserSync, cancelUserSync, getUserSyncStorageLocation, isUserSyncRunning, migrateSyncStorage, reorganizeSyncDownloadFiles, SYNC_STORAGE_LOCATIONS, type SyncStorageLocation } from './task/syncDownloadTask'
 import {
   applyCachedSingerEnrichment,
   cacheSingerDetailResult,
@@ -3372,7 +3372,7 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
         void readBody(req).then(async body => {
           try {
             const { newLocation } = JSON.parse(body)
-            if (!['root', 'data', 'custom', 'cache'].includes(newLocation)) {
+            if (!(SYNC_STORAGE_LOCATIONS as readonly string[]).includes(newLocation)) {
               res.writeHead(400, { 'Content-Type': 'application/json' })
               res.end(JSON.stringify({ success: false, message: '无效的存储位置，仅支持 root / data / custom / cache' }))
               return
@@ -3395,14 +3395,16 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
               }
             }
 
-            let migrateResult: { moved: number; skipped: number; errors: number; message: string }
+            const targetLocation = newLocation as SyncStorageLocation
+            const migrateResult = await migrateSyncStorage(username!, targetLocation)
+            if (migrateResult.errors > 0) {
+              res.writeHead(200, { 'Content-Type': 'application/json' })
+              res.end(JSON.stringify({ success: false, ...migrateResult }))
+              return
+            }
 
-            // migrateSyncStorage 支持全部方向（含迁入共享播放缓存 cache）
-            migrateResult = await migrateSyncStorage(username!, newLocation as 'root' | 'data' | 'custom' | 'cache')
-
-            // 保存新 storageLocation 到 data.json
             const syncData = getSyncDownloadData(username!)
-            syncData.storageLocation = newLocation as 'root' | 'data' | 'custom' | 'cache'
+            syncData.storageLocation = targetLocation
             saveSyncDownloadData(username!, syncData)
 
             res.writeHead(200, { 'Content-Type': 'application/json' })

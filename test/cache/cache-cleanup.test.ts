@@ -149,3 +149,35 @@ test('unplayed cache is evicted before older completed playback under size press
   assert.deepEqual(f.deleted, [unplayedRecent])
   assert.ok(fs.existsSync(playedOld))
 })
+
+test('CacheUsageGuard zero handoff releases immediately without shortening concurrent playback handoff', async t => {
+  const f = fixture(t)
+  let clock = 1000
+  const guard = new CacheUsageGuard(() => clock)
+  const bgFile = f.put('cache/bg-sync.flac', 100, 1)
+  const sharedFile = f.put('cache/shared.flac', 100, 1)
+  const clean = () => cleanupCacheDirectory(path.join(f.root, 'cache'), {
+    limitBytes: 1, protectedPaths: new Set(), isProtected: file => guard.protects(file), onDeleted: () => {},
+  })
+
+  // Background sync acquire with handoffMs=0 protects while active and releases immediately on completion
+  const releaseBg = guard.acquire(bgFile, 0)
+  assert.equal(guard.protects(bgFile), true)
+  releaseBg()
+  assert.equal(guard.protects(bgFile), false)
+
+  // Concurrent playback (30s handoff) + background sync (0ms handoff) retains the 30s deadline via Math.max
+  const releasePlayback = guard.acquire(sharedFile, 30_000)
+  const releaseSync = guard.acquire(sharedFile, 0)
+  releasePlayback()
+  releaseSync()
+  assert.equal(guard.protects(sharedFile), true)
+  await clean()
+  assert.ok(!fs.existsSync(bgFile), 'zero-handoff background file should be immediately evictable')
+  assert.ok(fs.existsSync(sharedFile), 'concurrent playback 30s handoff must not be shortened by zero-handoff release')
+
+  clock += 30_001
+  assert.equal(guard.protects(sharedFile), false)
+  await clean()
+  assert.ok(!fs.existsSync(sharedFile), 'shared file should be evictable once 30s handoff expires')
+})

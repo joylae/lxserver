@@ -1482,7 +1482,8 @@ function updateSyncDownloadBtnVisibility() {
         ? window.LocalMusicManager.filterFolder
         : '';
 
-    const shouldShow = currentFolderFilter === 'music';
+    const shouldShow = currentFolderFilter === 'music'
+        || (window._sdStorageLocation === 'cache' && (currentFolderFilter === 'cache' || currentFolderFilter === '' || currentFolderFilter === 'all'));
 
     if (shouldShow) {
         btn.classList.remove('hidden');

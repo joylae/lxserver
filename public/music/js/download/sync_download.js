@@ -11,6 +11,13 @@
   // ─────────────────────────────────────────────
   const $ = id => document.getElementById(id)
 
+  const _locDirDisplay = {
+    root: 'music/用户/歌单名/',
+    data: 'data/music/用户/歌单名/',
+    cache: 'cache/用户/（共享云端预热）',
+    custom: '自定义目录/歌单名/',
+  }
+
   const formatTime = ts => {
     if (!ts) return '—'
     const d = new Date(ts)
@@ -221,18 +228,11 @@
     const storageSelect = $('sd-storage-select')
     if (storageSelect) {
       const avail = Array.isArray(data.availableLocations) ? data.availableLocations : ['root', 'data', 'cache']
-      const locLabels = {
-        root: '根目录 /music/',
-        data: '数据目录 /data/music/',
-        cache: '共享播放缓存 /cache/（云端预热，按限额释放本地）',
-        custom: '自定义目录',
-      }
-      // 重新构建 options（保留 root / data，动态处理 custom）
       const existingCustom = storageSelect.querySelector('option[value="custom"]')
       if (avail.includes('custom') && !existingCustom) {
         const opt = document.createElement('option')
         opt.value = 'custom'
-        opt.textContent = locLabels.custom
+        opt.textContent = '自定义目录'
         storageSelect.appendChild(opt)
       } else if (!avail.includes('custom') && existingCustom) {
         existingCustom.remove()
@@ -303,10 +303,7 @@
 
     const footerDir = $('sd-footer-dir')
     if (footerDir) {
-      const footerBase = loc === 'root' ? 'music/用户/歌单名/'
-        : loc === 'custom' ? '自定义目录/歌单名/'
-        : loc === 'cache' ? 'cache/用户/（共享云端预热）'
-        : 'data/music/用户/歌单名/'
+      const footerBase = _locDirDisplay[loc] || _locDirDisplay.data
       footerDir.textContent = (enabled && dirTpl) ? `${footerBase}${dirTpl}/` : footerBase
     }
   }
@@ -1230,13 +1227,6 @@
   // ─────────────────────────────────────────────
   // 存储位置切换（含迁移确认）
   // ─────────────────────────────────────────────
-  const _locDirDisplay = {
-    root: 'music/用户/歌单名/',
-    data: 'data/music/用户/歌单名/',
-    cache: 'cache/用户/（共享云端预热）',
-    custom: '自定义目录/歌单名/',
-  }
-
   const onStorageLocationChange = (newLoc) => {
     const currentLoc = window._sdStorageLocation || 'data'
     if (newLoc === currentLoc) return
@@ -1260,7 +1250,9 @@
     if (toEl) toEl.textContent = toLabel
     if (subtitleEl) subtitleEl.textContent = `将同步歌曲从「${fromLabel}」迁移到「${toLabel}」`
     if (descEl) {
-      if (newLoc === 'custom') {
+      if (currentLoc === 'cache' && newLoc !== 'cache') {
+        descEl.textContent = '切换离开共享播放缓存模式后，现有播放缓存与 OpenList 云端备份保持不变，后续新同步的歌曲将写入目标目录。'
+      } else if (newLoc === 'custom') {
         descEl.textContent = '切换为自定义目录模式后，新同步的歌曲将存储在您的自定义目录中。现有已下载歌曲不会移动，需手动整理。'
       } else if (newLoc === 'cache') {
         descEl.textContent = '切换为共享播放缓存模式后，已同步歌单的存量歌曲将迁入共享缓存与 OpenList 云端曲库（已备份歌曲云端直接归位、零重传），本地超出缓存配额的已校验文件将自动释放，手动下载目录中的其他歌曲保持不动。'

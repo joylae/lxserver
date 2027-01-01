@@ -6453,7 +6453,7 @@ class SubsonicHandler {
               const playbackSignal = AbortSignal.timeout(4000)
                 const cloudQualities = probe.qualities.filter(q => !fallbackQuality || rank(q) < rank(fallbackQuality))
               for (const q of cloudQualities) {
-                for (const folder of ['cache', 'music'] as const) {
+                for (const folder of ['music', 'cache'] as const) {
                   const openlistBase = getFileName(musicInfo, q, folder === 'music', username)
                   const openlistSubPath = (folder === 'music' && typeof getSubPath === 'function')
                     ? getSubPath(musicInfo, q, true, username)
@@ -6573,14 +6573,10 @@ class SubsonicHandler {
                   return
                 }
                     }
-                    const cloudFidelityRank = (q: string) => {
-                        const norm = (q === 'hires' || q === 'flac24bit') ? 'flac' : q
-                        const idx = DOWNLOAD_QUALITY_PRIORITY.indexOf(norm)
-                        return idx >= 0 ? idx : DOWNLOAD_QUALITY_PRIORITY.length
-                    }
+                    const { getQualityRank } = require('../music/downloadQuality')
                     const cloudMeetsOrExceedsPreferred = openlistHit.quality === preferred
                         || (Boolean(global.lx.config['subsonic.transcode.enabled'])
-                            && cloudFidelityRank(openlistHit.quality) <= cloudFidelityRank(preferred))
+                            && getQualityRank(openlistHit.quality) >= getQualityRank(preferred))
                     if (cloudMeetsOrExceedsPreferred) {
                         await serveCloud()
                         if (res.headersSent || res.destroyed || res.writableEnded) return

@@ -146,8 +146,8 @@ export async function getOpenlistRecoveryHistory() {
 }
 
 import { OpenListClient, OpenListNotFoundError } from './openlistClient'
-import * as fileCacheModule from '@/server/music/fileCache'
-import { registerOpenListCacheFile, unregisterOpenListCacheFile, getCacheDir, getIndexItemByFilename, findCachedFilesBySongId, getUserNamingPattern, getUserCustomNamingTemplate, getFileName, getSubPath, parseDurationSeconds } from '@/server/music/fileCache'
+import { registerOpenListCacheFile, unregisterOpenListCacheFile, getCacheDir, getIndexItemByFilename, findCachedFilesBySongId, getUserNamingPattern, getUserCustomNamingTemplate, getFileName, getSubPath, parseDurationSeconds, normalizeSongId, checkAndCleanupCache } from '@/server/music/fileCache'
+import { getQualityRank, isEquivalentQuality, isQualityAllowedForTarget } from '@/server/music/downloadQuality'
 import { parseCloudFilename } from './openlistFilenameParser'
 import { callUserApiGetMusicUrl } from '@/server/sources/userApi'
 import { getUserDirname } from '@/user/data'
@@ -160,6 +160,9 @@ import {
   setBackupStatus,
   updateBackupTrackMetadata,
   softDeleteBackupRow,
+  softDeleteAttachmentRow,
+  getBackupFilesStamp,
+  hasCompletedCacheUploads,
   getBackupDbRevision,
   bumpBackupDbRevision,
   getBackupByLocalPath,
@@ -185,6 +188,14 @@ import {
   unlinkAttachment,
 } from './openlistBackupDb'
 import type { BackupFileRow, BackupStatus } from './openlistBackupDb'
+
+const recording = require('../integrations/recording') as {
+  recordingSignature: (name?: string, singer?: string) => string | null
+  primaryArtistKey: (singer?: string) => string
+  durationSeconds: (interval?: string | number) => number
+  matchingDuration: (a: number, b: number, strictMatch?: boolean) => boolean
+  sameVersion: (a: any, b: any) => boolean
+}
 
 type SyncMode = 'upload-delete' | 'upload' | 'sync' | 'download'
 
@@ -905,72 +916,11 @@ export function isOpenlistCacheFirstEnabled(): boolean {
   return c['openlist.playback.enable'] === true || (c['openlist.playback.enable'] === undefined && c['subsonic.playCacheFirst'] !== false && c['subsonic.playCacheFirstUseOpenlist'] === true)
 }
 
-/** 将 hires 与 flac24bit 视为等价音质档位 */
-function isEquivalentQuality(a?: string | null, b?: string | null): boolean {
-  if (!a || !b) return false
-  if (a === b) return true
-  const norm = (q: string) => (q === 'hires' || q === 'flac24bit') ? 'flac24bit' : q
-  return norm(a) === norm(b)
-}
-
-const CLOUD_QUALITY_RANK: Record<string, number> = {
-  '128k': 1,
-  '192k': 2,
-  '320k': 3,
-  'flac': 4,
-  'flac24bit': 5,
-  'hires': 5,
-  'dolby': 6,
-  'sky': 6,
-  'atmos': 7,
-  'atmos_plus': 8,
-  'master': 9,
-}
-
-function cloudQualityRank(quality?: string | null): number {
-  if (!quality) return 0
-  return CLOUD_QUALITY_RANK[quality] ?? 0
-}
-
-function isSpatialQuality(quality?: string | null): boolean {
-  return quality === 'atmos' || quality === 'atmos_plus'
-}
-
 function normalizeTrackLookupId(source?: string | null, id?: string | null, songmid?: string | null): string {
   const src = String(source || '').trim().toLowerCase()
   const raw = String(songmid || id || '').trim()
   if (!raw) return ''
-  if (!src) return raw
-  if (raw.startsWith(`${src}_`)) return raw
-  return raw.includes('_') ? raw : `${src}_${raw}`
-}
-
-function primaryArtistKey(singer?: string | null): string {
-  if (typeof singer !== 'string' || !singer.trim()) return ''
-  const first = singer.split(/[、,，/&／|;；]+| feat\.? | ft\.? /i)[0]?.trim() || ''
-  if (!first) return ''
-  const rec = require('../integrations/recording')
-  const sig = rec.recordingSignature('x', first)
-  if (!sig) return ''
-  try {
-    const parsed = JSON.parse(sig)
-    return Array.isArray(parsed?.[1]) ? String(parsed[1][0] || '') : ''
-  } catch {
-    return ''
-  }
-}
-
-function normalizedTitleKey(name?: string | null): string {
-  if (typeof name !== 'string' || !name.trim()) return ''
-  const rec = require('../integrations/recording')
-  const sig = rec.recordingSignature(name, 'artist')
-  if (!sig) return ''
-  try {
-    const parsed = JSON.parse(sig)
-    return typeof parsed?.[0] === 'string' ? parsed[0] : ''
-  } catch {
-    return ''
-  }
+  return normalizeSongId({ source: src || 'unknown', id: raw, songmid: raw })
 }
 
 export interface OpenlistTrackQuery {
@@ -1009,7 +959,6 @@ interface CloudIndexedEntry {
   quality: string
   signature: string | null
   seconds: number
-  titleKey: string
   primaryArtist: string
   meta: { name: string; singer: string; albumName: string; subtitle: string }
 }
@@ -1022,15 +971,69 @@ interface CloudTrackIndex {
 
 let cloudTrackIndexCache: CloudTrackIndex | null = null
 
+function extractRowTrackMeta(row: BackupFileRow, owner: string): {
+  source: string
+  normalizedId: string
+  quality: string
+  name: string
+  singer: string
+  albumName: string
+  subtitle: string
+  seconds: number
+  signature: string | null
+  primaryArtist: string
+} {
+  let parsedMeta: any = null
+  if (row.cache_metadata) {
+    try { parsedMeta = JSON.parse(row.cache_metadata) } catch { parsedMeta = null }
+  }
+  let parsedName = ''
+  let parsedSinger = ''
+  let parsedAlbum = ''
+  let parsedSource = ''
+  let parsedSongId = ''
+  let parsedQuality = ''
+  if (!parsedMeta || !parsedMeta.name || !parsedMeta.singer) {
+    const base = path.basename(row.local_path || row.remote_path)
+    try {
+      const parsed = parseCloudFilename(base, getUserNamingPattern(owner), getUserCustomNamingTemplate(owner))
+      parsedName = parsed.name || ''
+      parsedSinger = parsed.singer || ''
+      parsedAlbum = parsed.album || ''
+      parsedSource = parsed.source || ''
+      parsedSongId = parsed.songId || ''
+      parsedQuality = parsed.quality || ''
+    } catch { /* ignore filename parser errors */ }
+  }
+
+  const source = String(row.source || parsedMeta?.source || parsedSource || '').trim().toLowerCase()
+  const rawId = row.songmid || parsedMeta?.id || parsedMeta?.songmid || parsedSongId || ''
+  const normalizedId = normalizeTrackLookupId(source, rawId)
+  const quality = String(row.quality || parsedMeta?.quality || parsedQuality || 'unknown').trim()
+  const name = String(parsedMeta?.name || parsedName || '').trim()
+  const singer = String(parsedMeta?.singer || parsedSinger || '').trim()
+  const albumName = String(parsedMeta?.albumName || parsedMeta?.album || parsedAlbum || '').trim()
+  const subtitle = String(parsedMeta?.subtitle || parsedMeta?.meta?.subtitle || '').trim()
+  const seconds = recording.durationSeconds(parsedMeta?.interval)
+  const signature = (name && singer) ? recording.recordingSignature(name, singer) : null
+  return {
+    source,
+    normalizedId,
+    quality,
+    name,
+    singer,
+    albumName,
+    subtitle,
+    seconds,
+    signature,
+    primaryArtist: recording.primaryArtistKey(singer),
+  }
+}
+
 function getCloudTrackIndex(): CloudTrackIndex {
-  const db = getBackupDb()
-  const stamp = db.prepare(
-    'SELECT COUNT(*) AS c, COALESCE(MAX(updated_at), 0) AS m, COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END), 0) AS a, COALESCE(SUM(COALESCE(cloud_missing_count, 0)), 0) AS cm FROM openlist_backup_files',
-  ).get() as { c: number; m: number; a: number; cm: number }
-  const dbKey = `${getBackupDbRevision()}|${global.lx?.dataPath || ''}|${stamp.c}|${stamp.m}|${stamp.a}|${stamp.cm}`
+  const dbKey = `${getBackupFilesStamp()}|${global.lx?.dataPath || ''}`
   if (cloudTrackIndexCache?.key === dbKey) return cloudTrackIndexCache
 
-  const rec = require('../integrations/recording')
   const bySongKey = new Map<string, CloudIndexedEntry[]>()
   const byRecording = new Map<string, CloudIndexedEntry[]>()
   const rows = listAllBackups()
@@ -1064,62 +1067,28 @@ function getCloudTrackIndex(): CloudTrackIndex {
       continue
     }
 
-    let parsedMeta: any = null
-    if (row.cache_metadata) {
-      try { parsedMeta = JSON.parse(row.cache_metadata) } catch { parsedMeta = null }
-    }
-    let parsedName = ''
-    let parsedSinger = ''
-    let parsedAlbum = ''
-    let parsedSource = ''
-    let parsedSongId = ''
-    let parsedQuality = ''
-    if (!parsedMeta || !parsedMeta.name || !parsedMeta.singer) {
-      const base = path.basename(row.local_path || row.remote_path)
-      try {
-        const parsed = parseCloudFilename(base, getUserNamingPattern(owner), getUserCustomNamingTemplate(owner))
-        parsedName = parsed.name || ''
-        parsedSinger = parsed.singer || ''
-        parsedAlbum = parsed.album || ''
-        parsedSource = parsed.source || ''
-        parsedSongId = parsed.songId || ''
-        parsedQuality = parsed.quality || ''
-      } catch { /* ignore filename parser errors */ }
-    }
-
-    const source = String(row.source || parsedMeta?.source || parsedSource || '').trim().toLowerCase()
-    const rawId = row.songmid || parsedMeta?.id || parsedMeta?.songmid || parsedSongId || ''
-    const normalizedId = normalizeTrackLookupId(source, rawId)
-    const quality = String(row.quality || parsedMeta?.quality || parsedQuality || 'unknown').trim()
-    const name = String(parsedMeta?.name || parsedName || '').trim()
-    const singer = String(parsedMeta?.singer || parsedSinger || '').trim()
-    const albumName = String(parsedMeta?.albumName || parsedMeta?.album || parsedAlbum || '').trim()
-    const subtitle = String(parsedMeta?.subtitle || parsedMeta?.meta?.subtitle || '').trim()
-    const seconds = rec.durationSeconds(parsedMeta?.interval)
-    const signature = (name && singer) ? rec.recordingSignature(name, singer) : null
-
+    const meta = extractRowTrackMeta(row, owner)
     const entry: CloudIndexedEntry = {
       row,
       owner,
       folder,
-      source,
-      normalizedId,
-      quality,
-      signature,
-      seconds,
-      titleKey: normalizedTitleKey(name),
-      primaryArtist: primaryArtistKey(singer),
-      meta: { name, singer, albumName, subtitle },
+      source: meta.source,
+      normalizedId: meta.normalizedId,
+      quality: meta.quality,
+      signature: meta.signature,
+      seconds: meta.seconds,
+      primaryArtist: meta.primaryArtist,
+      meta: { name: meta.name, singer: meta.singer, albumName: meta.albumName, subtitle: meta.subtitle },
     }
 
-    if (source && normalizedId) {
-      const songKey = `${owner}\0${source}\0${normalizedId}`
+    if (meta.source && meta.normalizedId) {
+      const songKey = `${owner}\0${meta.source}\0${meta.normalizedId}`
       let list = bySongKey.get(songKey)
       if (!list) bySongKey.set(songKey, list = [])
       list.push(entry)
     }
-    if (signature) {
-      const recKey = `${owner}\0${signature}`
+    if (meta.signature) {
+      const recKey = `${owner}\0${meta.signature}`
       let list = byRecording.get(recKey)
       if (!list) byRecording.set(recKey, list = [])
       list.push(entry)
@@ -1130,43 +1099,41 @@ function getCloudTrackIndex(): CloudTrackIndex {
   return cloudTrackIndexCache
 }
 
-function pickBestCloudEntry(
-  entries: CloudIndexedEntry[],
+type RankedCloudCandidate = { entry: CloudIndexedEntry; matchedBy: 'exact' | 'alternate' | 'recording' }
+
+function pickBestCloudCandidate(
+  candidates: RankedCloudCandidate[],
   query: OpenlistTrackQuery,
-): CloudIndexedEntry | null {
+): RankedCloudCandidate | null {
   const allowedFolders = query.folders ? new Set(query.folders) : null
   const wantedQuality = query.quality && query.quality !== 'unknown' ? query.quality : undefined
-  const wantedRank = wantedQuality ? cloudQualityRank(wantedQuality) : 0
   const exact = query.exactQuality === true
 
-  const eligible = entries.filter(e => {
-    if (allowedFolders && !allowedFolders.has(e.folder)) return false
+  const eligible = candidates.filter(({ entry }) => {
+    if (allowedFolders && !allowedFolders.has(entry.folder)) return false
     if (wantedQuality) {
-      if (exact) {
-        if (!isEquivalentQuality(e.quality, wantedQuality)) return false
-      } else {
-        const rank = cloudQualityRank(e.quality)
-        if (rank <= 0) return false
-        if (rank !== wantedRank && isSpatialQuality(e.quality) && !isSpatialQuality(wantedQuality)) return false
-      }
+      if (exact) return isEquivalentQuality(entry.quality, wantedQuality)
+      return isQualityAllowedForTarget(entry.quality, wantedQuality)
     }
     return true
   })
   if (!eligible.length) return null
 
+  const matchOrder: Record<RankedCloudCandidate['matchedBy'], number> = { exact: 3, alternate: 2, recording: 1 }
   eligible.sort((a, b) => {
     if (!exact) {
-      const qa = cloudQualityRank(a.quality)
-      const qb = cloudQualityRank(b.quality)
+      const qa = getQualityRank(a.entry.quality, 0)
+      const qb = getQualityRank(b.entry.quality, 0)
       if (qa !== qb) return qb - qa
     }
-    const va = a.row.status === 'verified' ? 1 : 0
-    const vb = b.row.status === 'verified' ? 1 : 0
+    if (matchOrder[a.matchedBy] !== matchOrder[b.matchedBy]) return matchOrder[b.matchedBy] - matchOrder[a.matchedBy]
+    const va = a.entry.row.status === 'verified' ? 1 : 0
+    const vb = b.entry.row.status === 'verified' ? 1 : 0
     if (va !== vb) return vb - va
-    const fa = a.folder === 'music' ? 1 : 0
-    const fb = b.folder === 'music' ? 1 : 0
+    const fa = a.entry.folder === 'music' ? 1 : 0
+    const fb = b.entry.folder === 'music' ? 1 : 0
     if (fa !== fb) return fb - fa
-    return (b.row.updated_at || 0) - (a.row.updated_at || 0)
+    return (b.entry.row.updated_at || 0) - (a.entry.row.updated_at || 0)
   })
   return eligible[0]
 }
@@ -1191,62 +1158,82 @@ export function findOpenlistTrackRecord(
     return folderEnabled(dbUser, 'cache', cfg)
   }
 
-  // 1. Primary exact (source, normalizedId) match
+  const allCandidates: RankedCloudCandidate[] = []
+  const toHit = (picked: RankedCloudCandidate): OpenlistTrackHit => ({
+    row: picked.entry.row,
+    folder: picked.entry.folder,
+    quality: picked.entry.quality,
+    songId: picked.entry.normalizedId,
+    source: picked.entry.source,
+    matchedBy: picked.matchedBy,
+  })
+
   const primarySource = String(query.source || '').trim().toLowerCase()
   const primaryId = normalizeTrackLookupId(primarySource, query.id, query.songmid)
   if (primarySource && primaryId) {
-    const bucket = (index.bySongKey.get(`${dbUser}\0${primarySource}\0${primaryId}`) || []).filter(allowedScope)
-    const best = pickBestCloudEntry(bucket, query)
-    if (best) {
-      return { row: best.row, folder: best.folder, quality: best.quality, songId: best.normalizedId, source: best.source, matchedBy: 'exact' }
+    const exactCandidates = (index.bySongKey.get(`${dbUser}\0${primarySource}\0${primaryId}`) || [])
+      .filter(allowedScope)
+      .map(entry => ({ entry, matchedBy: 'exact' as const }))
+    if (query.exactQuality === true) {
+      const picked = pickBestCloudCandidate(exactCandidates, query)
+      if (picked) return toHit(picked)
+    } else {
+      allCandidates.push(...exactCandidates)
     }
   }
 
-  // 2. Explicit alternate tracks (e.g. playlist altSongIds) match
   if (Array.isArray(query.alternateTracks) && query.alternateTracks.length) {
-    const altMatches: CloudIndexedEntry[] = []
+    const altCandidates: RankedCloudCandidate[] = []
     for (const alt of query.alternateTracks) {
       const altSource = String(alt.source || '').trim().toLowerCase()
       const altId = normalizeTrackLookupId(altSource, alt.id, alt.songmid)
       if (!altSource || !altId) continue
       const bucket = index.bySongKey.get(`${dbUser}\0${altSource}\0${altId}`)
-      if (bucket) altMatches.push(...bucket.filter(allowedScope))
+      if (bucket) {
+        for (const entry of bucket) {
+          if (allowedScope(entry)) altCandidates.push({ entry, matchedBy: 'alternate' })
+        }
+      }
     }
-    const best = pickBestCloudEntry(altMatches, query)
-    if (best) {
-      return { row: best.row, folder: best.folder, quality: best.quality, songId: best.normalizedId, source: best.source, matchedBy: 'alternate' }
+    if (query.exactQuality === true) {
+      const picked = pickBestCloudCandidate(altCandidates, query)
+      if (picked) return toHit(picked)
+    } else {
+      allCandidates.push(...altCandidates)
     }
   }
 
-  // 3. Cross-source recording signature + duration + version consistency match
   if (query.allowCrossSource !== false && query.name && query.singer) {
-    const rec = require('../integrations/recording')
-    const sig = rec.recordingSignature(query.name, query.singer)
+    const sig = recording.recordingSignature(query.name, query.singer)
     if (sig) {
-      const qSec = rec.durationSeconds(query.interval)
-      const qTitleKey = normalizedTitleKey(query.name)
-      const qPrimaryArtist = primaryArtistKey(query.singer)
+      const qSec = recording.durationSeconds(query.interval)
+      const qPrimaryArtist = recording.primaryArtistKey(query.singer)
       const qVersionObj = {
         name: query.name,
         subtitle: query.subtitle || '',
         albumName: query.albumName || query.album || '',
       }
-      const candidates = (index.byRecording.get(`${dbUser}\0${sig}`) || []).filter(e => {
-        if (!allowedScope(e)) return false
-        if (!rec.sameVersion(qVersionObj, e.meta)) return false
-        if (qSec > 0 && e.seconds > 0) {
-          return rec.matchingDuration(qSec, e.seconds, query.strictMatch === true)
-        }
-        return !!qTitleKey && qTitleKey === e.titleKey && !!qPrimaryArtist && qPrimaryArtist === e.primaryArtist
-      })
-      const best = pickBestCloudEntry(candidates, query)
-      if (best) {
-        return { row: best.row, folder: best.folder, quality: best.quality, songId: best.normalizedId, source: best.source, matchedBy: 'recording' }
+      const recordingCandidates = (index.byRecording.get(`${dbUser}\0${sig}`) || [])
+        .filter(e => {
+          if (!allowedScope(e)) return false
+          if (!recording.sameVersion(qVersionObj, e.meta)) return false
+          if (qSec > 0 && e.seconds > 0) {
+            return recording.matchingDuration(qSec, e.seconds, query.strictMatch === true)
+          }
+          return !!qPrimaryArtist && qPrimaryArtist === e.primaryArtist
+        })
+        .map(entry => ({ entry, matchedBy: 'recording' as const }))
+      if (query.exactQuality === true) {
+        const picked = pickBestCloudCandidate(recordingCandidates, query)
+        if (picked) return toHit(picked)
+      } else {
+        allCandidates.push(...recordingCandidates)
       }
     }
   }
 
-  return null
+  const best = pickBestCloudCandidate(allCandidates, query)
+  return best ? toHit(best) : null
 }
 
 /** 在 OpenList 备份中按「确定性缓存文件名 base（或含子目录的相对路径）」匹配 verified/completed 记录 */
@@ -1377,21 +1364,7 @@ export async function resolveOpenlistCacheEntry(
   user: string,
   folderType: 'cache' | 'music',
   baseName: string,
-  song?: {
-    id?: string
-    songmid?: string
-    source?: string
-    quality?: string
-    name?: string
-    singer?: string
-    interval?: string | number
-    albumName?: string
-    album?: string
-    subtitle?: string
-    allowCrossSource?: boolean
-    strictMatch?: boolean
-    alternateTracks?: Array<{ id?: string; songmid?: string; source?: string }>
-  },
+  song?: Omit<OpenlistTrackQuery, 'folders' | 'exactQuality'>,
   signal?: AbortSignal,
 ): Promise<{ url: string; filename: string; quality: string } | null> {
   const dbUser = normalizeUser(user)
@@ -1407,7 +1380,26 @@ export async function resolveOpenlistCacheEntry(
     folders: [folderType],
     exactQuality: Boolean(song.quality && song.quality !== 'unknown'),
   }) : null
-  const row = indexedHit?.row || findOpenlistBackupRow(dbUser, folderType, baseName, song?.quality)
+  let row = indexedHit?.row || null
+  if (!row) {
+    const fallbackRow = findOpenlistBackupRow(dbUser, folderType, baseName, song?.quality)
+    if (fallbackRow) {
+      let compatible = true
+      if (song?.name && song?.singer) {
+        const meta = extractRowTrackMeta(fallbackRow, dbUser)
+        const qVersionObj = { name: song.name, subtitle: song.subtitle || '', albumName: song.albumName || song.album || '' }
+        if (!recording.sameVersion(qVersionObj, { name: meta.name, subtitle: meta.subtitle, albumName: meta.albumName })) {
+          compatible = false
+        } else {
+          const qSec = recording.durationSeconds(song.interval)
+          if (qSec > 0 && meta.seconds > 0 && !recording.matchingDuration(qSec, meta.seconds, song.strictMatch === true)) {
+            compatible = false
+          }
+        }
+      }
+      if (compatible) row = fallbackRow
+    }
+  }
   if (!row) return null
   try {
     const cl = getClient()
@@ -1459,9 +1451,7 @@ export async function resolveWebOpenlistPlaybackCache(
   const seconds = parseDurationSeconds(song.interval as any)
   for (const folder of ['music', 'cache'] as const) {
     const openlistBase = getFileName(song, quality, folder === 'music', username)
-    const openlistSubPath = (folder === 'music' && typeof getSubPath === 'function')
-      ? getSubPath(song, quality, true, username)
-      : ''
+    const openlistSubPath = folder === 'music' ? getSubPath(song, quality, true, username) : ''
     const openlistTarget = openlistSubPath ? `${openlistSubPath}/${openlistBase}` : openlistBase
     const hit = await resolveOpenlistCacheEntry(
       username,
@@ -1739,7 +1729,8 @@ export function onFileCached(
   const remotePath = cl.resolveRemotePath(`${user}/${folderType}/${relative}`)
 
   const existing = getBackupByLocalPath(user, folderType, localPath)
-  if (existing && !existing.deleted_at && (['uploading', 'completed'].includes(existing.status) || (existing.status === 'verified' && !localChanged(existing, false)))) {
+  const explicitCloudMissingRepair = meta.explicit === true && (existing?.cloud_missing_count || 0) > 0
+  if (existing && !existing.deleted_at && !explicitCloudMissingRepair && (['uploading', 'completed'].includes(existing.status) || (existing.status === 'verified' && !localChanged(existing, false)))) {
     // 已验证且本地未变：仅对「此前被标记过云端缺失」的记录借本次落盘核对云端。
     // 避免每次播放落盘都发 getFileInfo，只有待恢复的记录才需要确认云端是否已恢复或仍缺失。
     if (existing.status === 'verified' && (existing.cloud_missing_count || 0) > 0 && !enqueuedIds.has(`f:${existing.id}`)) {
@@ -1891,21 +1882,25 @@ export interface CacheUploadBackpressureState {
   cacheBackupEnabled: boolean
   pendingUploadBytes: number
   pendingCount: number
+  hasCompletedUploads: boolean
   connectionState: string
+  connectionFailures: number
 }
 
 export function getCacheUploadBackpressureState(user: string): CacheUploadBackpressureState {
   const cfg = getConfig()
   const dbUser = normalizeUser(user)
   const cacheBackupEnabled = cfg.enable && folderEnabled(dbUser, 'cache', cfg)
-  const connectionState = getOpenlistConnection().state
+  const conn = getOpenlistConnection()
   if (!cacheBackupEnabled) {
     return {
       enabled: cfg.enable,
       cacheBackupEnabled: false,
       pendingUploadBytes: 0,
       pendingCount: 0,
-      connectionState,
+      hasCompletedUploads: false,
+      connectionState: conn.state,
+      connectionFailures: conn.failures,
     }
   }
   ensureBackupTables()
@@ -1931,7 +1926,9 @@ export function getCacheUploadBackpressureState(user: string): CacheUploadBackpr
     cacheBackupEnabled: true,
     pendingUploadBytes,
     pendingCount,
-    connectionState,
+    hasCompletedUploads: hasCompletedCacheUploads(dbUser),
+    connectionState: conn.state,
+    connectionFailures: conn.failures,
   }
 }
 
@@ -2100,11 +2097,8 @@ export async function verifyPending(): Promise<void> {
     verifyRunning = false
     releaseBackup()
     if (verifiedCacheUsers.size && (global.lx?.config as any)?.['user.enableCacheSizeLimit']) {
-      const cleanupFn = (fileCacheModule as any)?.checkAndCleanupCache
-      if (typeof cleanupFn === 'function') {
-        for (const u of verifiedCacheUsers) {
-          void Promise.resolve(cleanupFn(u)).catch(() => {})
-        }
+      for (const u of verifiedCacheUsers) {
+        void checkAndCleanupCache(u).catch(() => {})
       }
     }
   }
@@ -2789,9 +2783,26 @@ export interface MigrateBackupToCacheParams {
   dstLyricLocalPath?: string
 }
 
+async function getRemoteInfoOrNull(
+  cl: OpenListClient,
+  remotePath: string,
+): Promise<Awaited<ReturnType<OpenListClient['getFileInfo']>> | null> {
+  try {
+    return await cl.getFileInfo(remotePath)
+  } catch (e) {
+    if (e instanceof OpenListNotFoundError) return null
+    throw e
+  }
+}
+
+export function registerMigratedLocalCacheFile(user: string, source: string | null | undefined, localPath: string): void {
+  ensureBackupTables()
+  upsertLocalFile({ user: normalizeUser(user), source: source || null, folderType: 'cache', localPath })
+}
+
 export async function migrateBackupRecordToCache(
   params: MigrateBackupToCacheParams,
-): Promise<{ outcome: 'remote_moved' | 'reused_remote' | 'needs_upload' | 'skipped'; remotePath?: string }> {
+): Promise<{ outcome: 'remote_moved' | 'reused_remote' | 'needs_upload' | 'deferred' | 'conflict' | 'unavailable'; remotePath?: string; migratedLyric?: boolean }> {
   const { user, srcLocalPath, dstCacheLocalPath, targetFilename, cacheItem, srcLyricPath, dstLyricLocalPath } = params
   const dbUser = normalizeUser(user)
   const cfg = getConfig()
@@ -2799,7 +2810,31 @@ export async function migrateBackupRecordToCache(
 
   const srcRow = getBackupByLocalPath(dbUser, 'music', srcLocalPath)
     || getBackupByLocalPath('_system', 'data', srcLocalPath)
-  const srcLrcDataRow = srcLyricPath ? getBackupByLocalPath('_system', 'data', srcLyricPath) : null
+  const expectedSrcLyricPath = srcLyricPath || srcLocalPath.replace(/\.[^.]+$/, '.lrc')
+  const srcLrcDataRow = getBackupByLocalPath('_system', 'data', expectedSrcLyricPath)
+  const hasLocalFile = fs.existsSync(srcLocalPath)
+
+  if (srcRow && !srcRow.deleted_at && (srcRow.status === 'uploading' || enqueuedIds.has(`f:${srcRow.id}`))) {
+    return { outcome: 'deferred' }
+  }
+
+  const softDeleteSourceRecords = () => {
+    if (srcRow && !srcRow.deleted_at) {
+      for (const att of listAttachments(srcRow.id)) {
+        if (unlinkAttachment(srcRow.id, att.id) === 0) {
+          softDeleteAttachmentRow(att.id)
+          if (att.local_path) softDeleteLocalFile(srcRow.user, att.local_path)
+        }
+      }
+      softDeleteBackupRow(srcRow.id)
+      softDeleteLocalFile(srcRow.user, srcLocalPath)
+    }
+    if (srcLrcDataRow && !srcLrcDataRow.deleted_at) {
+      softDeleteBackupRow(srcLrcDataRow.id)
+      softDeleteLocalFile(srcLrcDataRow.user, expectedSrcLyricPath)
+    }
+  }
+
   const isCloudReady = Boolean(
     srcRow
     && !srcRow.deleted_at
@@ -2810,35 +2845,22 @@ export async function migrateBackupRecordToCache(
 
   const cl = getClient()
   const entry = cfg.userBackups.find(u => u.user === dbUser && u.enabled)
-  if (!isCloudReady || !srcRow || !cl || !cfg.enable || !folderEnabled(dbUser, 'cache', cfg)) {
-    if (srcRow && !srcRow.deleted_at) {
-      softDeleteBackupRow(srcRow.id)
-      softDeleteLocalFile(srcRow.user, srcLocalPath)
-    }
-    if (srcLrcDataRow && !srcLrcDataRow.deleted_at) {
-      softDeleteBackupRow(srcLrcDataRow.id)
-      if (srcLyricPath) softDeleteLocalFile(srcLrcDataRow.user, srcLyricPath)
-    }
+  if (!isCloudReady || !srcRow) {
+    if (!hasLocalFile) return { outcome: 'unavailable' }
+    softDeleteSourceRecords()
     return { outcome: 'needs_upload' }
+  }
+  if (!cl || !cfg.enable || !folderEnabled(dbUser, 'cache', cfg)) {
+    return { outcome: 'unavailable' }
   }
 
   const dstRemotePath = cl.resolveRemotePath(`${dbUser}/cache/${targetFilename}`)
-  let dstInfo: Awaited<ReturnType<OpenListClient['getFileInfo']>> | null = null
-  try { dstInfo = await cl.getFileInfo(dstRemotePath) } catch (e) {
-    if (!(e instanceof OpenListNotFoundError)) throw e
-  }
-  let srcInfo: Awaited<ReturnType<OpenListClient['getFileInfo']>> | null = null
-  if (srcRow.remote_path !== dstRemotePath) {
-    try { srcInfo = await cl.getFileInfo(srcRow.remote_path) } catch (e) {
-      if (!(e instanceof OpenListNotFoundError)) throw e
-    }
-  } else {
-    srcInfo = dstInfo
-  }
+  const dstInfo = await getRemoteInfoOrNull(cl, dstRemotePath)
+  const srcInfo = srcRow.remote_path === dstRemotePath ? dstInfo : await getRemoteInfoOrNull(cl, srcRow.remote_path)
 
   let localSize: number | null = srcRow.size ?? null
   let localHash: string | null = srcRow.local_hash ?? null
-  if (fs.existsSync(srcLocalPath)) {
+  if (hasLocalFile) {
     try {
       const st = fs.statSync(srcLocalPath)
       if (localSize == null) localSize = st.size
@@ -2846,22 +2868,22 @@ export async function migrateBackupRecordToCache(
     } catch { /* ignore */ }
   }
 
+  if (dstInfo && localSize != null && dstInfo.size != null && dstInfo.size !== localSize) {
+    return { outcome: 'conflict' }
+  }
+
   let outcome: 'remote_moved' | 'reused_remote'
   let finalInfo = dstInfo
-  if (dstInfo && (localSize == null || dstInfo.size == null || dstInfo.size === localSize)) {
+  if (dstInfo) {
     outcome = 'reused_remote'
     finalInfo = dstInfo
-  } else if (!dstInfo && srcInfo) {
+  } else if (srcInfo) {
     await moveRemotePathSafely(cl, srcRow.remote_path, dstRemotePath)
     outcome = 'remote_moved'
     finalInfo = srcInfo
   } else {
-    softDeleteBackupRow(srcRow.id)
-    softDeleteLocalFile(srcRow.user, srcLocalPath)
-    if (srcLrcDataRow && !srcLrcDataRow.deleted_at) {
-      softDeleteBackupRow(srcLrcDataRow.id)
-      if (srcLyricPath) softDeleteLocalFile(srcLrcDataRow.user, srcLyricPath)
-    }
+    if (!hasLocalFile) return { outcome: 'unavailable' }
+    softDeleteSourceRecords()
     return { outcome: 'needs_upload' }
   }
 
@@ -2893,51 +2915,41 @@ export async function migrateBackupRecordToCache(
     cloudMissingCount: 0,
   })
 
-  if (srcLyricPath && dstLyricLocalPath) {
-    const dstLrcRemote = cl.resolveRemotePath(`${dbUser}/cache/${path.basename(dstLyricLocalPath)}`)
-    const oldAtts = listAttachments(srcRow.id)
-    const oldLrcAtt = oldAtts.find(a =>
-      a.category === 'lyric'
-      && (!a.local_path || normFsComparePath(a.local_path) === normFsComparePath(srcLyricPath)),
-    )
-    const oldLrcRemote = oldLrcAtt?.remote_path || (srcLrcDataRow && !srcLrcDataRow.deleted_at ? srcLrcDataRow.remote_path : null)
-    if (oldLrcRemote) {
-      let dstLrcExists = false
-      try { await cl.getFileInfo(dstLrcRemote); dstLrcExists = true } catch (e) {
-        if (!(e instanceof OpenListNotFoundError)) throw e
+  let migratedLyric = false
+  const effectiveDstLyricPath = dstLyricLocalPath || dstCacheLocalPath.replace(/\.[^.]+$/, '.lrc')
+  const oldAtts = listAttachments(srcRow.id)
+  const oldLrcAtt = oldAtts.find(a =>
+    a.category === 'lyric'
+    && (!a.local_path || normFsComparePath(a.local_path) === normFsComparePath(expectedSrcLyricPath)),
+  )
+  const oldLrcRemote = oldLrcAtt?.remote_path || (srcLrcDataRow && !srcLrcDataRow.deleted_at ? srcLrcDataRow.remote_path : null)
+  if (oldLrcRemote) {
+    const dstLrcRemote = cl.resolveRemotePath(`${dbUser}/cache/${path.basename(effectiveDstLyricPath)}`)
+    const dstLrcInfo = await getRemoteInfoOrNull(cl, dstLrcRemote)
+    if (!dstLrcInfo) {
+      const oldLrcInfo = await getRemoteInfoOrNull(cl, oldLrcRemote)
+      if (oldLrcInfo) {
+        await moveRemotePathSafely(cl, oldLrcRemote, dstLrcRemote)
       }
-      if (!dstLrcExists) {
-        let oldLrcExists = false
-        try { await cl.getFileInfo(oldLrcRemote); oldLrcExists = true } catch (e) {
-          if (!(e instanceof OpenListNotFoundError)) throw e
-        }
-        if (oldLrcExists) {
-          await moveRemotePathSafely(cl, oldLrcRemote, dstLrcRemote)
-        }
-      }
-      const lrcSize = oldLrcAtt?.size ?? srcLrcDataRow?.size ?? (fs.existsSync(srcLyricPath) ? fs.statSync(srcLyricPath).size : null)
-      const lrcHash = oldLrcAtt?.local_hash ?? srcLrcDataRow?.local_hash ?? (fs.existsSync(srcLyricPath) ? hashFile(srcLyricPath) : null)
-      const migratedAtt = upsertAttachment({
-        backupFileId: newRow.id,
-        user: dbUser,
-        folderType: 'cache',
-        localPath: dstLyricLocalPath,
-        remotePath: dstLrcRemote,
-        category: 'lyric',
-        size: lrcSize,
-        status: 'verified',
-      })
-      setAttachmentStatus(migratedAtt.id, 'verified', { size: lrcSize, localHash: lrcHash })
     }
-    if (srcLrcDataRow && !srcLrcDataRow.deleted_at) {
-      softDeleteBackupRow(srcLrcDataRow.id)
-      softDeleteLocalFile(srcLrcDataRow.user, srcLyricPath)
-    }
+    const lrcSize = oldLrcAtt?.size ?? srcLrcDataRow?.size ?? (fs.existsSync(expectedSrcLyricPath) ? fs.statSync(expectedSrcLyricPath).size : null)
+    const lrcHash = oldLrcAtt?.local_hash ?? srcLrcDataRow?.local_hash ?? (fs.existsSync(expectedSrcLyricPath) ? hashFile(expectedSrcLyricPath) : null)
+    const migratedAtt = upsertAttachment({
+      backupFileId: newRow.id,
+      user: dbUser,
+      folderType: 'cache',
+      localPath: effectiveDstLyricPath,
+      remotePath: dstLrcRemote,
+      category: 'lyric',
+      size: lrcSize,
+      status: 'verified',
+    })
+    setAttachmentStatus(migratedAtt.id, 'verified', { size: lrcSize, localHash: lrcHash })
+    migratedLyric = true
   }
 
-  softDeleteBackupRow(srcRow.id)
-  softDeleteLocalFile(srcRow.user, srcLocalPath)
-  return { outcome, remotePath: dstRemotePath }
+  softDeleteSourceRecords()
+  return { outcome, remotePath: dstRemotePath, migratedLyric }
 }
 
 /**
@@ -3452,11 +3464,7 @@ export async function deleteOpenlistBackups(ids: number[], skipMainRemote = fals
           try { fs.unlinkSync(a.local_path); softDeleteLocalFile(row.user, a.local_path) } catch { /* ignore */ }
         }
       }
-      // 软删除主记录
-      db.prepare(
-        'UPDATE openlist_backup_files SET deleted_at = ?, status = ?, error = NULL WHERE id = ?',
-      ).run(ts, 'deleted', id)
-      bumpBackupDbRevision()
+      softDeleteBackupRow(id)
       // 主文件本地：仅 cache 类型物理删除本地临时副本（music 为用户实际文件，仅软删记录）
       if (row.folder_type === 'cache' && row.local_path && fs.existsSync(row.local_path) && countLocalPathRefs(row.local_path, id, -1) === 0) {
         try { fs.unlinkSync(row.local_path); softDeleteLocalFile(row.user, row.local_path) } catch { /* ignore */ }
