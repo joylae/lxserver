@@ -3077,7 +3077,7 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
           const globalCustSwitch = !!global.lx.config['user.enableCustomMusicDir']
           const userCustCfg = global.lx.config.users?.find((u: any) => u.name === username)
           const hasCustomDir = globalCustSwitch && !!userCustCfg?.enableCustomMusicDir && !!userCustCfg?.customMusicDir
-          const availableLocations: string[] = ['root', 'data']
+          const availableLocations: string[] = ['root', 'data', 'cache']
           if (hasCustomDir) availableLocations.push('custom')
 
           res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -3372,9 +3372,9 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
         void readBody(req).then(async body => {
           try {
             const { newLocation } = JSON.parse(body)
-            if (!['root', 'data', 'custom'].includes(newLocation)) {
+            if (!['root', 'data', 'custom', 'cache'].includes(newLocation)) {
               res.writeHead(400, { 'Content-Type': 'application/json' })
-              res.end(JSON.stringify({ success: false, message: '无效的存储位置，仅支持 root / data / custom' }))
+              res.end(JSON.stringify({ success: false, message: '无效的存储位置，仅支持 root / data / custom / cache' }))
               return
             }
             // 同步运行中不允许切换
@@ -3397,12 +3397,12 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
 
             let migrateResult: { moved: number; skipped: number; errors: number; message: string }
 
-            // migrateSyncStorage 已支持全部三种方向（root↔data、root/data↔custom）
-            migrateResult = await migrateSyncStorage(username!, newLocation as 'root' | 'data' | 'custom')
+            // migrateSyncStorage 支持全部方向（含迁入共享播放缓存 cache）
+            migrateResult = await migrateSyncStorage(username!, newLocation as 'root' | 'data' | 'custom' | 'cache')
 
             // 保存新 storageLocation 到 data.json
             const syncData = getSyncDownloadData(username!)
-            syncData.storageLocation = newLocation as 'root' | 'data' | 'custom'
+            syncData.storageLocation = newLocation as 'root' | 'data' | 'custom' | 'cache'
             saveSyncDownloadData(username!, syncData)
 
             res.writeHead(200, { 'Content-Type': 'application/json' })

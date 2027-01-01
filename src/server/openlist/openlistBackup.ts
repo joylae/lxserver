@@ -936,10 +936,11 @@ function isSpatialQuality(quality?: string | null): boolean {
 
 function normalizeTrackLookupId(source?: string | null, id?: string | null, songmid?: string | null): string {
   const src = String(source || '').trim().toLowerCase()
-  const raw = String(id || songmid || '').trim()
+  const raw = String(songmid || id || '').trim()
   if (!raw) return ''
   if (!src) return raw
-  return raw.startsWith(`${src}_`) ? raw : `${src}_${raw}`
+  if (raw.startsWith(`${src}_`)) return raw
+  return raw.includes('_') ? raw : `${src}_${raw}`
 }
 
 function primaryArtistKey(singer?: string | null): string {

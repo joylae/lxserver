@@ -35,10 +35,12 @@ export interface SyncFailedSong {
   album?: string
 }
 
+export type SyncStorageLocation = 'root' | 'data' | 'custom' | 'cache'
+
 export interface SyncDownloadData {
   enabled: boolean
   preferredQuality?: string // 歌单同步下载指定音质 ('128k' | '320k' | 'flac' | 'flac24bit' 等，默认 '320k')
-  storageLocation?: 'root' | 'data' | 'custom' // 同步下载存储位置，默认 'data'
+  storageLocation?: SyncStorageLocation // 同步下载存储位置，默认 'data'
   lastCustomMusicDir?: string // 上次记录/生效的自定义音乐目录物理路径
   downloadLyric?: boolean // 同步下载时是否下载 .lrc 歌词文件，默认 true
   embedLyric?: boolean   // 同步下载时是否将歌词写入音频文件的 USLT 标签，默认 true
@@ -459,10 +461,12 @@ const DOWNLOAD_TIMEOUT_MS = 120000 // 单曲下载超时 120s
 
 /** 用于标识自定义目录模式的哨兵值（非 CACHE_ROOTS 枚举） */
 const CACHE_LOCATION_CUSTOM = 'custom'
+/** 用于标识共享播放缓存（云端预热）模式的哨兵值 */
+const CACHE_LOCATION_SHARED = 'cache'
 
 /**
  * 获取指定用户同步下载的有效存储位置。
- * 返回 CACHE_ROOTS.ROOT / CACHE_ROOTS.DATA 或哨兵 'custom'。
+ * 返回 CACHE_ROOTS.ROOT / CACHE_ROOTS.DATA 或哨兵 'custom' / 'cache'。
  */
 const getEffectiveCacheLocation = (username: string): string => {
   try {
@@ -470,6 +474,7 @@ const getEffectiveCacheLocation = (username: string): string => {
     const loc = syncData.storageLocation || 'data'
     if (loc === 'root') return fileCache.CACHE_ROOTS.ROOT
     if (loc === 'custom') return CACHE_LOCATION_CUSTOM
+    if (loc === 'cache') return CACHE_LOCATION_SHARED
     return fileCache.CACHE_ROOTS.DATA
   } catch {
     return fileCache.CACHE_ROOTS.DATA
@@ -554,7 +559,7 @@ const safeMove = (src: string, dst: string): void => {
 /**
  * 导出当前用户同步下载存储位置（供前端 status API 获取）
  */
-export const getUserSyncStorageLocation = (username: string): 'root' | 'data' | 'custom' => {
+export const getUserSyncStorageLocation = (username: string): SyncStorageLocation => {
   try {
     const syncData = getSyncDownloadData(username)
     return syncData.storageLocation || 'data'
@@ -581,7 +586,7 @@ export const isUserSyncRunning = (username: string): boolean => {
  */
 export const migrateSyncStorage = async (
   username: string,
-  newLocation: 'root' | 'data' | 'custom',
+  newLocation: SyncStorageLocation,
   options?: {
     overrideOldCustomDir?: string
     overrideNewCustomDir?: string
@@ -598,7 +603,9 @@ export const migrateSyncStorage = async (
     ? fileCache.CACHE_ROOTS.ROOT
     : newLocation === 'data'
       ? fileCache.CACHE_ROOTS.DATA
-      : CACHE_LOCATION_CUSTOM
+      : newLocation === 'cache'
+        ? CACHE_LOCATION_SHARED
+        : CACHE_LOCATION_CUSTOM
 
   const configuredCustomDir = getCustomSyncDir(username)
   const oldCustomDir = options?.overrideOldCustomDir || syncData.lastCustomMusicDir || configuredCustomDir
@@ -646,7 +653,7 @@ export const migrateSyncStorage = async (
   let moved = 0, skipped = 0, errors = 0
 
   // ── 场景 A：root ↔ data（均走 fileCache.indexManager）──────────────────────
-  if (currentLoc !== CACHE_LOCATION_CUSTOM && targetLocStr !== CACHE_LOCATION_CUSTOM) {
+  if (currentLoc !== CACHE_LOCATION_CUSTOM && currentLoc !== CACHE_LOCATION_SHARED && targetLocStr !== CACHE_LOCATION_CUSTOM && targetLocStr !== CACHE_LOCATION_SHARED) {
     const srcDir = fileCache.getCacheDir(username, true, currentLoc)
     const dstDir = fileCache.getCacheDir(username, true, targetLocStr)
     const srcItems = fileCache.indexManager.getAll(username, 'music', currentLoc)
@@ -870,6 +877,198 @@ export interface DownloadSongMeta {
   resolvedQuality?: string
 }
 
+interface ExistingTrackTierHit {
+  tier: 'local_music' | 'local_cache' | 'openlist'
+  quality: string
+  songId: string
+  source: string
+  fullPath?: string
+  item?: fileCache.CacheItem
+}
+
+const isSpatialQualityTier = (quality?: string): boolean => quality === 'atmos' || quality === 'atmos_plus'
+
+const isQualitySatisfied = (actualQuality: string | undefined, targetQuality: string): boolean => {
+  if (!actualQuality || actualQuality === 'unknown') return false
+  const actualRank = getQualityRank(actualQuality)
+  const targetRank = getQualityRank(targetQuality)
+  if (actualRank < targetRank) return false
+  if (actualRank !== targetRank && isSpatialQualityTier(actualQuality) && !isSpatialQualityTier(targetQuality)) return false
+  return true
+}
+
+const parseSourceFromNormalizedId = (id?: string): string => {
+  const m = /^([a-z][a-z0-9]{0,15})_/i.exec(String(id || '').trim())
+  return m ? m[1].toLowerCase() : ''
+}
+
+const findBestLocalItemForSong = (
+  items: fileCache.CacheItem[],
+  baseDir: string,
+  song: any,
+  targetSongId: string,
+  altSongId: string | undefined,
+  preferredQuality: string,
+  strictMatch: boolean,
+): { item: fileCache.CacheItem; fullPath: string; songId: string; source: string } | null => {
+  const recording = require('../integrations/recording')
+  const audioPolicy = require('../music/audioPolicy')
+  const targetSig = recording.recordingSignature(song?.name, song?.singer)
+  const targetSec = recording.durationSeconds(song?.interval)
+  const targetRank = getQualityRank(preferredQuality)
+
+  let best: { item: fileCache.CacheItem; fullPath: string; songId: string; source: string; score: number } | null = null
+  for (const item of items) {
+    if (!item?.filename) continue
+    const itemNormId = fileCache.normalizeSongId(item) || item.id
+    const exactMatch = itemNormId === targetSongId || item.id === targetSongId
+    const altMatch = !!altSongId && (itemNormId === altSongId || item.id === altSongId)
+    let recordingMatch = false
+    if (!exactMatch && !altMatch && targetSig) {
+      const itemSig = recording.recordingSignature(item.name, item.singer)
+      if (itemSig === targetSig && recording.sameVersion(song, item)) {
+        const itemSec = recording.durationSeconds(item.interval)
+        if (targetSec > 0 && itemSec > 0) {
+          recordingMatch = recording.matchingDuration(targetSec, itemSec, strictMatch)
+        } else {
+          recordingMatch = true
+        }
+      }
+    }
+    if (!exactMatch && !altMatch && !recordingMatch) continue
+
+    const fullPath = path.resolve(baseDir, item.filename)
+    if (!fs.existsSync(fullPath) || !audioPolicy.validFile(fullPath, song)) continue
+    const qRank = getQualityRank(item.quality)
+    if (qRank !== targetRank && isSpatialQualityTier(item.quality) && !isSpatialQualityTier(preferredQuality)) continue
+
+    const matchPriority = exactMatch ? 3 : altMatch ? 2 : 1
+    const score = qRank * 10 + matchPriority
+    if (!best || score > best.score) {
+      best = {
+        item,
+        fullPath,
+        songId: itemNormId || item.id,
+        source: item.source || parseSourceFromNormalizedId(itemNormId),
+        score,
+      }
+    }
+  }
+  return best ? { item: best.item, fullPath: best.fullPath, songId: best.songId, source: best.source } : null
+}
+
+const findExistingTrackAcrossTiers = (
+  username: string,
+  song: any,
+  preferredQuality: string,
+  listCfg: SyncDownloadPlaylistConfig | undefined,
+  strictMatch: boolean,
+): ExistingTrackTierHit | null => {
+  const targetSongId = fileCache.normalizeSongId(song)
+  const altId = listCfg?.altSongIds?.[targetSongId]
+  const locations = fileCache.getCacheLocations(username)
+  const hits: ExistingTrackTierHit[] = []
+
+  // Tier 1: local music (+ enabled custom music dir)
+  for (const loc of locations) {
+    const dir = fileCache.getCacheDir(username, true, loc)
+    const items = fileCache.indexManager.getAll(username, 'music', loc)
+    const hit = findBestLocalItemForSong(items, dir, song, targetSongId, altId, preferredQuality, strictMatch)
+    if (hit) {
+      hits.push({ tier: 'local_music', quality: hit.item.quality || 'unknown', songId: hit.songId, source: hit.source, fullPath: hit.fullPath, item: hit.item })
+    }
+  }
+  const customDir = getCustomSyncDir(username)
+  if (customDir) {
+    const customItems = Array.from(loadCustomSyncIndex(customDir, username).values())
+    const hit = findBestLocalItemForSong(customItems, customDir, song, targetSongId, altId, preferredQuality, strictMatch)
+    if (hit) {
+      hits.push({ tier: 'local_music', quality: hit.item.quality || 'unknown', songId: hit.songId, source: hit.source, fullPath: hit.fullPath, item: hit.item })
+    }
+  }
+
+  // Tier 2: local cache
+  for (const loc of locations) {
+    const dir = fileCache.getCacheDir(username, false, loc)
+    const items = fileCache.indexManager.getAll(username, 'cache', loc)
+    const hit = findBestLocalItemForSong(items, dir, song, targetSongId, altId, preferredQuality, strictMatch)
+    if (hit) {
+      hits.push({ tier: 'local_cache', quality: hit.item.quality || 'unknown', songId: hit.songId, source: hit.source, fullPath: hit.fullPath, item: hit.item })
+    }
+  }
+
+  // Tier 3: OpenList cloud backup (cache + music, completed/verified, not cloud-missing)
+  const openlistBackup = require('../openlist/openlistBackup') as typeof import('../openlist/openlistBackup')
+  const altSource = parseSourceFromNormalizedId(altId)
+  const cloudHit = openlistBackup.findOpenlistTrackRecord(username, {
+    id: targetSongId,
+    songmid: song.songmid || song.meta?.songmid,
+    source: song.source,
+    name: song.name,
+    singer: song.singer,
+    albumName: song.albumName || song.meta?.albumName || (typeof song.album === 'string' ? song.album : song.album?.name),
+    interval: song.interval || song.meta?.interval,
+    subtitle: song.subtitle || song.meta?.subtitle,
+    quality: preferredQuality,
+    exactQuality: false,
+    allowCrossSource: true,
+    strictMatch,
+    alternateTracks: altId && altSource ? [{ id: altId, source: altSource }] : undefined,
+    folders: ['music', 'cache'],
+  })
+  if (cloudHit) {
+    hits.push({ tier: 'openlist', quality: cloudHit.quality, songId: cloudHit.songId || targetSongId, source: cloudHit.source || song.source || '' })
+  }
+
+  if (!hits.length) return null
+  const tierPriority: Record<ExistingTrackTierHit['tier'], number> = { local_music: 3, local_cache: 2, openlist: 1 }
+  hits.sort((a, b) => {
+    const qa = getQualityRank(a.quality)
+    const qb = getQualityRank(b.quality)
+    if (qa !== qb) return qb - qa
+    return tierPriority[b.tier] - tierPriority[a.tier]
+  })
+  return hits[0]
+}
+
+const ensureLocalCacheQueuedForOpenlist = (username: string, hit: ExistingTrackTierHit): void => {
+  if (hit.tier !== 'local_cache' || !hit.fullPath) return
+  try {
+    const openlistBackupDb = require('../openlist/openlistBackupDb') as typeof import('../openlist/openlistBackupDb')
+    const openlistBackup = require('../openlist/openlistBackup') as typeof import('../openlist/openlistBackup')
+    const existing = openlistBackupDb.getBackupByLocalPath(username, 'cache', hit.fullPath)
+    const alreadyBackedOrActive = existing
+      && !existing.deleted_at
+      && ['pending', 'uploading', 'completed', 'verified'].includes(existing.status)
+      && !(existing.cloud_missing_count > 0)
+    if (!alreadyBackedOrActive) {
+      openlistBackup.onFileCached(username, 'cache', hit.fullPath, {
+        source: hit.source,
+        songmid: hit.songId,
+        quality: hit.quality,
+        origin: 'platform',
+        explicit: true,
+      })
+    }
+  } catch (e: any) {
+    syncLog.warn('[同步下载] 补触发本地缓存 OpenList 上传失败:', e?.message || e)
+  }
+}
+
+const evaluateCacheSyncTrack = (
+  bestHit: ExistingTrackTierHit | null,
+  preferredQuality: string,
+  skipExisting: boolean,
+  songId: string,
+  listCfg?: SyncDownloadPlaylistConfig,
+): { needDownload: boolean; isUpgrade: boolean } => {
+  if (!bestHit) return { needDownload: true, isUpgrade: false }
+  if (skipExisting) return { needDownload: false, isUpgrade: false }
+  if (isQualitySatisfied(bestHit.quality, preferredQuality)) return { needDownload: false, isUpgrade: false }
+  if (listCfg?.resolvedQualities?.[songId] === preferredQuality) return { needDownload: false, isUpgrade: false }
+  return { needDownload: true, isUpgrade: true }
+}
+
 export const downloadSongToSubPath = async (
   songInfo: any,
   quality: string,
@@ -878,6 +1077,7 @@ export const downloadSongToSubPath = async (
   signal?: AbortSignal,
   metaOut?: DownloadSongMeta,
   policyOverride?: SyncResolvePolicy,
+  existingHit?: { quality: string; songId?: string },
 ): Promise<'ok' | 'exists' | Error> => {
   const resolver = _resolver
   if (!resolver) return new Error('Sync download resolver not initialized')
@@ -921,9 +1121,9 @@ export const downloadSongToSubPath = async (
       ? fileCache.getSubPath(finalSongInfo, finalQuality, true, username)
       : ''
     const effectiveSubPath = innerSub ? `${subPath}/${innerSub}` : subPath
-    const download = (target: fileCache.DownloadProvenance) => withTimeout(
+    const download = (target: fileCache.DownloadProvenance, isOnlyDownload: boolean = true) => withTimeout(
       downloadSignal => fileCache.downloadAndCache(
-        finalSongInfo, resolved.url, finalQuality, username, downloadSignal, true, shouldCacheLyric, shouldEmbedLyric,
+        finalSongInfo, resolved.url, finalQuality, username, downloadSignal, isOnlyDownload, shouldCacheLyric, shouldEmbedLyric,
         {
           requestedSource: finalSongInfo.requestedSource || finalSongInfo.source,
           downloadSource: finalSongInfo.downloadSource,
@@ -933,6 +1133,25 @@ export const downloadSongToSubPath = async (
       ),
       DOWNLOAD_TIMEOUT_MS, `下载歌曲超时 (${DOWNLOAD_TIMEOUT_MS / 1000}s)`, signal
     )
+
+    // ── 场景 0：cache 模式 ── 扁平写入用户播放缓存目录并显式入队 OpenList，避免按歌单重复存盘
+    if (effectiveLoc === CACHE_LOCATION_SHARED) {
+      if (existingHit?.quality && getQualityRank(finalQuality) <= getQualityRank(existingHit.quality)) {
+        if (metaOut) {
+          metaOut.resolvedSongId = existingHit.songId || songId
+          metaOut.resolvedQuality = existingHit.quality
+        }
+        return 'exists'
+      }
+      const userCacheLoc = fileCache.getUserCacheLocation(username)
+      touchGlobalLock()
+      await download({ subPathOverride: '', location: userCacheLoc, explicitDownload: true }, false)
+      touchGlobalLock()
+      if (signal?.aborted) return new Error('Aborted')
+      const songKey = songId + '_' + finalQuality
+      const prog = fileCache.cacheProgress.get(fileCache.getProgressKey(songKey, username))
+      return prog?.status === 'exists' ? 'exists' : 'ok'
+    }
 
     // ── 场景 1：custom 模式 ── 直接下载至 customDir/{subPath}/{innerSub}，不走任何 staging 中转
     if (effectiveLoc === CACHE_LOCATION_CUSTOM) {
@@ -1083,12 +1302,13 @@ const downloadWithRetry = async (
   maxRetries: number = 3,
   signal?: AbortSignal,
   policyOverride?: SyncResolvePolicy,
+  existingHit?: { quality: string; songId?: string },
 ): Promise<{ status: 'ok' | 'exists' | 'failed'; reason?: string; resolvedSongId?: string; resolvedQuality?: string }> => {
   let lastErr: Error | undefined
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     if (signal?.aborted) return { status: 'failed', reason: 'Aborted' }
     const metaOut: DownloadSongMeta = {}
-    const result = await downloadSongToSubPath(song, quality, username, subPath, signal, metaOut, policyOverride)
+    const result = await downloadSongToSubPath(song, quality, username, subPath, signal, metaOut, policyOverride, existingHit)
     if (result === 'ok') return { status: 'ok', ...metaOut }
     if (result === 'exists') return { status: 'exists', ...metaOut }
     lastErr = result instanceof Error ? result : new Error(String(result))
@@ -1311,6 +1531,9 @@ const syncUserPlaylists = async (username: string, signal?: AbortSignal, targetP
       return { needDownload: true, isUpgrade: true }
     }
 
+    const isCacheMode = cacheLocation === CACHE_LOCATION_SHARED
+    const strictMatch = syncData.strictMatch === true
+
     // 预扫描所有需下载和需删除的歌曲
     let overallTotal = 0
     const plans: Array<{
@@ -1318,9 +1541,10 @@ const syncUserPlaylists = async (username: string, signal?: AbortSignal, targetP
       subPath: string
       remoteSongs: any[]
       remoteSongIds: Set<string>
-      toDownload: any[]   // 真正需要下载（本地没有或音质需升级）的歌曲子集
+      toDownload: any[]   // 真正需要下载（本地/云端均无有效版本或音质需升级）的歌曲子集
       toDelete: string[]
       localSongsMap: Map<string, fileCache.CacheItem>
+      tierHits?: Map<string, ExistingTrackTierHit | null>
     }> = []
 
     for (const list of targetLists) {
@@ -1328,6 +1552,20 @@ const syncUserPlaylists = async (username: string, signal?: AbortSignal, targetP
       const listCfg = syncData.playlists[list.id]
       const remoteSongs: any[] = Array.isArray(list.list) ? list.list : []
       const remoteSongIds = new Set<string>(remoteSongs.map((s: any) => fileCache.normalizeSongId(s)))
+
+      if (isCacheMode) {
+        const tierHits = new Map<string, ExistingTrackTierHit | null>()
+        const toDownload = remoteSongs.filter((s: any) => {
+          const songId = fileCache.normalizeSongId(s)
+          const hit = findExistingTrackAcrossTiers(username, s, quality, listCfg, strictMatch)
+          tierHits.set(songId, hit)
+          return evaluateCacheSyncTrack(hit, quality, skipExisting, songId, listCfg).needDownload
+        })
+        overallTotal += toDownload.length
+        plans.push({ list, subPath, remoteSongs, remoteSongIds, toDownload, toDelete: [], localSongsMap: new Map(), tierHits })
+        continue
+      }
+
       const protectedAltIds = new Set<string>()
       if (listCfg?.altSongIds) {
         for (const [origId, altId] of Object.entries(listCfg.altSongIds)) {
@@ -1372,7 +1610,7 @@ const syncUserPlaylists = async (username: string, signal?: AbortSignal, targetP
 
     for (const plan of plans) {
       if (currentSignal.aborted) break
-      const { list, subPath, remoteSongs, remoteSongIds, toDownload, toDelete, localSongsMap } = plan
+      const { list, subPath, remoteSongs, remoteSongIds, toDownload, toDelete, localSongsMap, tierHits } = plan
       const listCfg = syncData.playlists[list.id] ?? {
         enabled: true, lastSyncTime: null, failedSongs: []
       }
@@ -1410,12 +1648,24 @@ const syncUserPlaylists = async (username: string, signal?: AbortSignal, targetP
         if (currentSignal.aborted) break
         const song = remoteSongs[i]
         const songId = fileCache.normalizeSongId(song)
-        const oldExisting = findExistingLocalSong(songId, localSongsMap, listCfg)
+        const tierHit = isCacheMode
+          ? (tierHits?.has(songId) ? tierHits.get(songId)! : findExistingTrackAcrossTiers(username, song, quality, listCfg, strictMatch))
+          : null
+        const oldExisting = isCacheMode ? undefined : findExistingLocalSong(songId, localSongsMap, listCfg)
 
-        const { needDownload, isUpgrade } = shouldDownloadPlaylistSong(oldExisting, songId, listCfg)
+        const { needDownload, isUpgrade } = isCacheMode
+          ? evaluateCacheSyncTrack(tierHit, quality, skipExisting, songId, listCfg)
+          : shouldDownloadPlaylistSong(oldExisting, songId, listCfg)
 
         if (!needDownload) {
-          // 本地已有且无需重新下载，直接跳过，不请求音源、不占用下载进度计数
+          if (isCacheMode && tierHit) {
+            if (tierHit.tier === 'local_cache') ensureLocalCacheQueuedForOpenlist(username, tierHit)
+            if (tierHit.songId && tierHit.songId !== songId) {
+              if (!listCfg.altSongIds) listCfg.altSongIds = {}
+              listCfg.altSongIds[songId] = tierHit.songId
+            }
+          }
+          // 已有有效版本且无需重新下载，直接跳过，不请求音源、不占用下载进度计数
           progress.successCount++
           continue
         }
@@ -1427,7 +1677,16 @@ const syncUserPlaylists = async (username: string, signal?: AbortSignal, targetP
         progress.currentSongName = `${song.name || song.id}${song.singer ? ' - ' + song.singer : ''}`
 
         addLog(progress, `  [${i + 1}/${remoteSongs.length}] ${isUpgrade ? '更新音质' : '下载'}: ${song.name} - ${song.singer} (${quality})`)
-        const result = await downloadWithRetry(song, quality, username, subPath, 3, currentSignal)
+        const result = await downloadWithRetry(
+          song,
+          quality,
+          username,
+          subPath,
+          3,
+          currentSignal,
+          undefined,
+          isCacheMode && tierHit ? { quality: tierHit.quality, songId: tierHit.songId } : undefined,
+        )
 
         if (result.status === 'ok') {
           const targetLookupId = result.resolvedSongId || songId
@@ -1686,6 +1945,9 @@ export const reorganizeSyncDownloadFiles = async (
 
   const syncData = getSyncDownloadData(username)
   const effectiveLoc = getEffectiveCacheLocation(username)
+  if (effectiveLoc === CACHE_LOCATION_SHARED) {
+    return { moved: 0, skipped: 0, failed: 0, storageLocation: effectiveLoc, message: '共享播放缓存模式固定扁平存储，无需重组目录' }
+  }
   const folderSet = new Set<string>()
   const playlistsMap = syncData.playlists || {}
   for (const pl of Object.values(playlistsMap) as any[]) {

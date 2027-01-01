@@ -28,6 +28,8 @@ process.once('exit', () => {
 const fileCache = require('../../src/server/music/fileCache') as typeof import('../../src/server/music/fileCache')
 const openlistBackup = require('../../src/server/openlist/openlistBackup') as typeof import('../../src/server/openlist/openlistBackup')
 const openlistBackupDb = require('../../src/server/openlist/openlistBackupDb') as typeof import('../../src/server/openlist/openlistBackupDb')
+const syncDownloadTask = require('../../src/server/task/syncDownloadTask') as typeof import('../../src/server/task/syncDownloadTask')
+const { getUserSpace } = require('../../src/user') as typeof import('../../src/user')
 const { subsonicHandler } = require('../../src/server/integrations/subsonic') as typeof import('../../src/server/integrations/subsonic')
 
 interface AudioSpec {
@@ -560,4 +562,267 @@ test('01: 本地 cache 淘汰后，跨平台换源歌曲经 Web 与 Subsonic(代
   const remainingLocalAudio = fs.readdirSync(cacheDir).filter(f => f.endsWith('.flac') || f.endsWith('.mp3'))
   assert.deepEqual(remainingLocalAudio, [])
   assert.equal(mockOpenList.uploads.length, uploadsBeforePlayback)
+})
+
+async function waitForSyncDone(username: string, timeoutMs = 15_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (!syncDownloadTask.isUserSyncRunning(username)) return
+    await new Promise(r => setTimeout(r, 25))
+  }
+  throw new Error('Timed out waiting for syncDownloadTask to finish')
+}
+
+async function startAudioSourceServer(t: test.TestContext, routes: Record<string, { body: Buffer; contentType: string }>) {
+  const hits: string[] = []
+  const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname
+    hits.push(pathname)
+    const entry = routes[pathname]
+    if (!entry) { res.writeHead(404); res.end(); return }
+    res.writeHead(200, {
+      'Content-Type': entry.contentType,
+      'Content-Length': String(entry.body.length),
+      'Accept-Ranges': 'bytes',
+    })
+    res.end(req.method === 'HEAD' ? undefined : entry.body)
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    server.closeAllConnections()
+    server.close()
+  })
+  return {
+    baseUrl: `http://127.0.0.1:${(server.address() as any).port}`,
+    hits,
+  }
+}
+
+test('02: 共享播放缓存模式在解析前执行四级复用、云端免落盘、未传缓存补标上传、新曲扁平落盘且换曲免删', async t => {
+  const { mockOpenList } = await createSandbox(t, {
+    'backup.openlist.types': [],
+    'openlist.onlyPlayed': true,
+    'openlist.onlyPlayedCompleted': false,
+  })
+
+  const musicDir = fileCache.getCacheDir('joylae', true, 'data')
+  const cacheDir = fileCache.getCacheDir('joylae', false, 'data')
+  fs.mkdirSync(musicDir, { recursive: true })
+  fs.mkdirSync(cacheDir, { recursive: true })
+
+  // Track 1: local music FLAC
+  const bufM1 = makeAudioFixture({ ext: 'flac', durationSec: 12, title: '本地下载曲', artist: '歌手甲', album: '专辑甲' })
+  const nameM1 = '本地下载曲 - 歌手甲 - flac - 专辑甲.flac'
+  fs.writeFileSync(path.join(musicDir, nameM1), bufM1)
+  fileCache.indexManager.update('joylae', {
+    id: 'tx_m1', songmid: 'm1', source: 'tx', name: '本地下载曲', singer: '歌手甲', album: '专辑甲',
+    interval: '00:12', quality: 'flac', filename: nameM1, folder: 'music', mtime: Date.now(), size: bufM1.length, ext: 'flac',
+  }, 'music', 'data')
+
+  // Track 2: local cache FLAC NOT yet backed up (simulates onlyPlayed skipped earlier)
+  const bufC1 = makeAudioFixture({ ext: 'flac', durationSec: 12, title: '本地缓存未上云', artist: '歌手乙', album: '专辑乙' })
+  const nameC1 = '本地缓存未上云 - 歌手乙 - flac - 专辑乙.flac'
+  const pathC1 = path.join(cacheDir, nameC1)
+  fs.writeFileSync(pathC1, bufC1)
+  fileCache.indexManager.update('joylae', {
+    id: 'tx_c1', songmid: 'c1', source: 'tx', name: '本地缓存未上云', singer: '歌手乙', album: '专辑乙',
+    interval: '00:12', quality: 'flac', filename: nameC1, folder: 'cache', mtime: Date.now(), size: bufC1.length, ext: 'flac',
+  }, 'cache', 'data')
+
+  // Track 3: cloud-only exact FLAC (evicted locally)
+  const bufCloud1 = makeAudioFixture({ ext: 'flac', durationSec: 12, title: '云端同源曲', artist: '歌手丙', album: '专辑丙' })
+  const nameCloud1 = '云端同源曲 - 歌手丙 - flac - 专辑丙.flac'
+  const pathCloud1 = path.join(cacheDir, nameCloud1)
+  const remoteCloud1 = `/lx/joylae/cache/${nameCloud1}`
+  mockOpenList.remote.set(remoteCloud1, { body: bufCloud1, modified: new Date().toISOString() })
+  const rCloud1 = openlistBackupDb.upsertBackupFile({
+    user: 'joylae', folderType: 'cache', localPath: pathCloud1, remotePath: remoteCloud1,
+    size: bufCloud1.length, name: nameCloud1, source: 'tx', songmid: 'tx_cloud1', quality: 'flac',
+    mode: 'upload', status: 'verified', direction: 'upload',
+    cacheMetadata: JSON.stringify({ id: 'tx_cloud1', songmid: 'cloud1', source: 'tx', name: '云端同源曲', singer: '歌手丙', album: '专辑丙', interval: '00:12', quality: 'flac' }),
+  })
+  openlistBackupDb.setBackupStatus(rCloud1.id, 'verified', { size: bufCloud1.length })
+
+  // Track 4: cloud-only cross-platform FLAC (wy in cloud, tx in playlist with casing diff)
+  const bufCloudAlt = makeAudioFixture({ ext: 'flac', durationSec: 12, title: '云端换源曲', artist: 'By2', album: 'Twins' })
+  const nameCloudAlt = '云端换源曲 - By2 - flac - Twins.flac'
+  const pathCloudAlt = path.join(cacheDir, nameCloudAlt)
+  const remoteCloudAlt = `/lx/joylae/cache/${nameCloudAlt}`
+  mockOpenList.remote.set(remoteCloudAlt, { body: bufCloudAlt, modified: new Date().toISOString() })
+  const rCloudAlt = openlistBackupDb.upsertBackupFile({
+    user: 'joylae', folderType: 'cache', localPath: pathCloudAlt, remotePath: remoteCloudAlt,
+    size: bufCloudAlt.length, name: nameCloudAlt, source: 'wy', songmid: 'wy_cloud_alt9', quality: 'flac',
+    mode: 'upload', status: 'verified', direction: 'upload',
+    cacheMetadata: JSON.stringify({ id: 'wy_cloud_alt9', songmid: 'cloud_alt9', source: 'wy', name: '云端换源曲', singer: 'By2', album: 'Twins', interval: '00:12', quality: 'flac' }),
+  })
+  openlistBackupDb.setBackupStatus(rCloudAlt.id, 'verified', { size: bufCloudAlt.length })
+
+  // Track 6: cloud-missing row (cloud_missing_count > 0, no local file) -> MUST re-download
+  const bufMissing = makeAudioFixture({ ext: 'flac', durationSec: 12, title: '云端缺失修复曲', artist: '歌手己', album: '专辑己' })
+  const nameMissing = '云端缺失修复曲 - 歌手己 - flac - 专辑己.flac'
+  const rMissing = openlistBackupDb.upsertBackupFile({
+    user: 'joylae', folderType: 'cache', localPath: path.join(cacheDir, nameMissing), remotePath: `/lx/joylae/cache/${nameMissing}`,
+    size: bufMissing.length, name: nameMissing, source: 'tx', songmid: 'tx_missing1', quality: 'flac',
+    mode: 'upload', status: 'verified', direction: 'upload',
+    cacheMetadata: JSON.stringify({ id: 'tx_missing1', songmid: 'missing1', source: 'tx', name: '云端缺失修复曲', singer: '歌手己', album: '专辑己', interval: '00:12', quality: 'flac' }),
+  })
+  openlistBackupDb.setBackupStatus(rMissing.id, 'verified', { size: bufMissing.length, cloudMissingCount: 1 })
+
+  // Track 5: brand-new song
+  const bufNew1 = makeAudioFixture({ ext: 'flac', durationSec: 12, title: '全新预热曲', artist: '歌手戊', album: '专辑戊' })
+  const audioSource = await startAudioSourceServer(t, {
+    '/new1.flac': { body: bufNew1, contentType: 'audio/flac' },
+    '/missing1.flac': { body: bufMissing, contentType: 'audio/flac' },
+  })
+
+  const resolvedIds: string[] = []
+  syncDownloadTask.setSongResolver(async (songInfo, quality) => {
+    const sid = fileCache.normalizeSongId(songInfo)
+    resolvedIds.push(sid)
+    if (sid === 'tx_new1') return { url: `${audioSource.baseUrl}/new1.flac`, quality: 'flac', songInfo }
+    if (sid === 'tx_missing1') return { url: `${audioSource.baseUrl}/missing1.flac`, quality: 'flac', songInfo }
+    throw new Error(`Unexpected online resolution for ${sid} (${quality})`)
+  })
+
+  const songs = [
+    { id: 'tx_m1', songmid: 'm1', source: 'tx', name: '本地下载曲', singer: '歌手甲', albumName: '专辑甲', interval: '00:12' },
+    { id: 'tx_c1', songmid: 'c1', source: 'tx', name: '本地缓存未上云', singer: '歌手乙', albumName: '专辑乙', interval: '00:12' },
+    { id: 'tx_cloud1', songmid: 'cloud1', source: 'tx', name: '云端同源曲', singer: '歌手丙', albumName: '专辑丙', interval: '00:12' },
+    { id: 'tx_cloudalt', songmid: 'cloudalt', source: 'tx', name: '云端换源曲', singer: 'BY2', albumName: 'Twins', interval: '00:12' },
+    { id: 'tx_new1', songmid: 'new1', source: 'tx', name: '全新预热曲', singer: '歌手戊', albumName: '专辑戊', interval: '00:12' },
+    { id: 'tx_missing1', songmid: 'missing1', source: 'tx', name: '云端缺失修复曲', singer: '歌手己', albumName: '专辑己', interval: '00:12' },
+  ]
+
+  const userSpace = getUserSpace('joylae')
+  await userSpace.listManage.listDataManage.listDataOverwrite({
+    defaultList: [],
+    loveList: [],
+    userList: [{ id: 'pl_daily', name: '每日推荐', source: 'tx', list: songs }],
+  })
+
+  syncDownloadTask.saveSyncDownloadData('joylae', {
+    enabled: true,
+    preferredQuality: 'flac',
+    storageLocation: 'cache',
+    downloadLyric: false,
+    embedLyric: false,
+    applyDirTemplate: true, // must be ignored in cache mode
+    skipExisting: false,
+    playlists: {
+      pl_daily: { enabled: true, lastSyncTime: null, failedSongs: [] },
+    },
+    lastSyncTime: null,
+    lastSyncResult: null,
+  })
+
+  // 1st sync: only tx_new1 and tx_missing1 should resolve online
+  await syncDownloadTask.triggerUserSync('joylae')
+  await waitForSyncDone('joylae')
+  await waitForOpenListIdle()
+  await openlistBackup.verifyPending()
+
+  assert.deepEqual(resolvedIds.sort(), ['tx_missing1', 'tx_new1'])
+  // Cloud-only songs were NOT pulled back to local disk
+  assert.equal(fs.existsSync(pathCloud1), false, 'cloud-only exact song must not be downloaded locally')
+  assert.equal(fs.existsSync(pathCloudAlt), false, 'cloud-only cross-platform song must not be downloaded locally')
+  // Brand-new song written flat into cache/ (NO 每日推荐/ subdirectory)
+  assert.equal(fs.existsSync(path.join(cacheDir, '每日推荐')), false, 'cache mode must not create playlist subdirs')
+  assert.equal(fs.existsSync(path.join(musicDir, '每日推荐')), false, 'cache mode must not write into music dir')
+  const new1Flat = path.join(cacheDir, '全新预热曲 - 歌手戊 - flac - 专辑戊.flac')
+  assert.ok(fs.existsSync(new1Flat), 'expected new song flat in cache/')
+  // Both new song AND previously unbacked local cache hit (tx_c1) uploaded despite onlyPlayed=true
+  assert.ok(mockOpenList.remote.has('/lx/joylae/cache/全新预热曲 - 歌手戊 - flac - 专辑戊.flac'))
+  assert.ok(mockOpenList.remote.has(`/lx/joylae/cache/${nameC1}`), 'unbacked local cache hit must be promoted to OpenList upload')
+  assert.equal(openlistBackupDb.getBackupByLocalPath('joylae', 'cache', new1Flat)?.status, 'verified')
+  assert.equal(openlistBackupDb.getBackupByLocalPath('joylae', 'cache', pathC1)?.status, 'verified')
+  // Cross-platform hit recorded altSongIds for fast O(1) subsequent lookup
+  const afterFirst = syncDownloadTask.getSyncDownloadData('joylae')
+  assert.equal(afterFirst.playlists.pl_daily.altSongIds?.tx_cloudalt, 'wy_cloud_alt9')
+
+  // Evict new1 from local cache and run 2nd sync -> 0 resolver calls, stays evicted locally
+  fs.unlinkSync(new1Flat)
+  fileCache.indexManager.removeByFilename('joylae', path.basename(new1Flat), 'cache', 'data')
+  resolvedIds.length = 0
+  await syncDownloadTask.triggerUserSync('joylae')
+  await waitForSyncDone('joylae')
+  assert.deepEqual(resolvedIds, [])
+  assert.equal(fs.existsSync(new1Flat), false, 'evicted verified song must not be re-downloaded on next sync')
+  assert.match(syncDownloadTask.getSyncDownloadData('joylae').lastSyncResult || '', /增加 0 首，减少 0 首，失败 0 首/)
+
+  // Rotate playlist removing tx_new1 & tx_cloud_alt -> cloud backup preserved, stale state cleaned
+  await userSpace.listManage.listDataManage.listDataOverwrite({
+    defaultList: [],
+    loveList: [],
+    userList: [{ id: 'pl_daily', name: '每日推荐', source: 'tx', list: songs.slice(0, 3) }],
+  })
+  resolvedIds.length = 0
+  await syncDownloadTask.triggerUserSync('joylae')
+  await waitForSyncDone('joylae')
+  assert.deepEqual(resolvedIds, [])
+  assert.ok(mockOpenList.remote.has('/lx/joylae/cache/全新预热曲 - 歌手戊 - flac - 专辑戊.flac'), 'removing from playlist must keep cloud cache')
+  assert.ok(fs.existsSync(pathC1), 'removing songs in cache mode must not delete shared local cache files')
+  const afterRotate = syncDownloadTask.getSyncDownloadData('joylae')
+  assert.equal(afterRotate.playlists.pl_daily.altSongIds?.tx_cloudalt, undefined, 'stale altSongIds entry should be cleaned')
+})
+
+test('02: 低音质云端命中在 skipExisting=false 时尝试升级并短路同档下载，在 skipExisting=true 时直接零解析跳过', async t => {
+  const { mockOpenList } = await createSandbox(t, { 'backup.openlist.types': [] })
+  const cacheDir = fileCache.getCacheDir('joylae', false, 'data')
+  fs.mkdirSync(cacheDir, { recursive: true })
+
+  const buf320 = makeAudioFixture({ ext: 'mp3', durationSec: 12, title: '低音质曲目', artist: '歌手A', album: '专辑A' })
+  const name320 = '低音质曲目 - 歌手A - 320k - 专辑A.mp3'
+  const remote320 = `/lx/joylae/cache/${name320}`
+  mockOpenList.remote.set(remote320, { body: buf320, modified: new Date().toISOString() })
+  const row = openlistBackupDb.upsertBackupFile({
+    user: 'joylae', folderType: 'cache', localPath: path.join(cacheDir, name320), remotePath: remote320,
+    size: buf320.length, name: name320, source: 'tx', songmid: 'tx_low1', quality: '320k',
+    mode: 'upload', status: 'verified', direction: 'upload',
+    cacheMetadata: JSON.stringify({ id: 'tx_low1', songmid: 'low1', source: 'tx', name: '低音质曲目', singer: '歌手A', album: '专辑A', interval: '00:12', quality: '320k' }),
+  })
+  openlistBackupDb.setBackupStatus(row.id, 'verified', { size: buf320.length })
+
+  const audioSource = await startAudioSourceServer(t, {
+    '/low320.mp3': { body: buf320, contentType: 'audio/mpeg' },
+  })
+  let resolveCount = 0
+  syncDownloadTask.setSongResolver(async (songInfo) => {
+    resolveCount++
+    // Online only has 320k (not higher than existing cloud 320k)
+    return { url: `${audioSource.baseUrl}/low320.mp3`, quality: '320k', songInfo }
+  })
+
+  const songLow = { id: 'tx_low1', songmid: 'low1', source: 'tx', name: '低音质曲目', singer: '歌手A', albumName: '专辑A', interval: '00:12' }
+  const userSpace = getUserSpace('joylae')
+  await userSpace.listManage.listDataManage.listDataOverwrite({
+    defaultList: [], loveList: [],
+    userList: [{ id: 'pl_low', name: '测试歌单', source: 'tx', list: [songLow] }],
+  })
+
+  // Case A: skipExisting=true -> 0 resolver calls immediately
+  syncDownloadTask.saveSyncDownloadData('joylae', {
+    enabled: true, preferredQuality: 'flac', storageLocation: 'cache',
+    downloadLyric: false, embedLyric: false, skipExisting: true,
+    playlists: { pl_low: { enabled: true, lastSyncTime: null, failedSongs: [] } },
+    lastSyncTime: null, lastSyncResult: null,
+  })
+  await syncDownloadTask.triggerUserSync('joylae')
+  await waitForSyncDone('joylae')
+  assert.equal(resolveCount, 0)
+
+  // Case B: skipExisting=false -> tries online once, sees 320k <= existing 320k, short-circuits without downloading, then skips 2nd sync
+  const cfgB = syncDownloadTask.getSyncDownloadData('joylae')
+  cfgB.skipExisting = false
+  syncDownloadTask.saveSyncDownloadData('joylae', cfgB)
+  await syncDownloadTask.triggerUserSync('joylae')
+  await waitForSyncDone('joylae')
+  assert.equal(resolveCount, 1)
+  assert.equal(audioSource.hits.length, 0, 'must short-circuit without downloading same-or-lower quality audio')
+  assert.equal(syncDownloadTask.getSyncDownloadData('joylae').playlists.pl_low.resolvedQualities?.tx_low1, 'flac')
+
+  // 2nd sync with skipExisting=false -> resolvedQualities remembers exhausted flac, 0 resolver calls
+  resolveCount = 0
+  await syncDownloadTask.triggerUserSync('joylae')
+  await waitForSyncDone('joylae')
+  assert.equal(resolveCount, 0)
 })

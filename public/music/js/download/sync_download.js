@@ -220,8 +220,13 @@
     // 存储位置 select 渲染
     const storageSelect = $('sd-storage-select')
     if (storageSelect) {
-      const avail = Array.isArray(data.availableLocations) ? data.availableLocations : ['root', 'data']
-      const locLabels = { root: '根目录 /music/', data: '数据目录 /data/music/', custom: '自定义目录' }
+      const avail = Array.isArray(data.availableLocations) ? data.availableLocations : ['root', 'data', 'cache']
+      const locLabels = {
+        root: '根目录 /music/',
+        data: '数据目录 /data/music/',
+        cache: '共享播放缓存 /cache/（云端预热，按限额释放本地）',
+        custom: '自定义目录',
+      }
       // 重新构建 options（保留 root / data，动态处理 custom）
       const existingCustom = storageSelect.querySelector('option[value="custom"]')
       if (avail.includes('custom') && !existingCustom) {
@@ -262,11 +267,16 @@
 
   const refreshDirTemplateHint = (storageLocOverride) => {
     const loc = storageLocOverride || window._sdStorageLocation || _currentData?.storageLocation || 'data'
+    const isCacheMode = loc === 'cache'
     const basePrefix = loc === 'root' ? 'music/<用户>/<歌单名>'
       : loc === 'custom' ? '自定义目录/<歌单名>'
+      : loc === 'cache' ? '播放缓存 cache/<用户>'
       : 'data/music/<用户>/<歌单名>'
     const applyDirSw = $('sd-apply-dir-template-switch')
-    const enabled = applyDirSw ? !!applyDirSw.checked : !!_currentData?.syncDownload?.applyDirTemplate
+    if (applyDirSw) {
+      applyDirSw.disabled = isCacheMode || !!_currentData?.progress?.isRunning
+    }
+    const enabled = !isCacheMode && (applyDirSw ? !!applyDirSw.checked : !!_currentData?.syncDownload?.applyDirTemplate)
     const dirTpl = (window.settings?.serverDownloadDirTemplate || '').trim()
     const platformTpls = window.settings?.serverPlatformTemplates || {}
     const platformDirOverrideCount = Object.values(platformTpls).filter(
@@ -278,7 +288,9 @@
 
     const hintEl = $('sd-dir-template-path-hint')
     if (hintEl) {
-      if (!enabled) {
+      if (isCacheMode) {
+        hintEl.innerHTML = '共享播放缓存模式固定扁平存储，与日常播放共用缓存并自动备份至 OpenList；本地超限淘汰后仍保持已同步状态并从云端按需播放，不适用歌单目录模板。'
+      } else if (!enabled) {
         hintEl.innerHTML = `当前路径结构：<code class="font-mono text-emerald-600 dark:text-emerald-400">${_esc(basePrefix)}/歌曲文件</code>`
       } else if (dirTpl) {
         hintEl.innerHTML = `当前路径结构：<code class="font-mono text-teal-600 dark:text-teal-400">${_esc(basePrefix)}/${_esc(dirTpl)}/歌曲文件</code>${platformNote}`
@@ -293,6 +305,7 @@
     if (footerDir) {
       const footerBase = loc === 'root' ? 'music/用户/歌单名/'
         : loc === 'custom' ? '自定义目录/歌单名/'
+        : loc === 'cache' ? 'cache/用户/（共享云端预热）'
         : 'data/music/用户/歌单名/'
       footerDir.textContent = (enabled && dirTpl) ? `${footerBase}${dirTpl}/` : footerBase
     }
@@ -584,7 +597,7 @@
     if (masterSw)  masterSw.disabled  = locked
     if (qualitySel) qualitySel.disabled = locked
     if (storageSel) storageSel.disabled = locked
-    if (applyDirSw) applyDirSw.disabled = locked
+    if (applyDirSw) applyDirSw.disabled = locked || (window._sdStorageLocation || _currentData?.storageLocation) === 'cache'
     if (skipExistingSw) skipExistingSw.disabled = locked
     if (sourceFallbackSel) sourceFallbackSel.disabled = locked
     if (qualityFallbackSw) qualityFallbackSw.disabled = locked
@@ -1220,6 +1233,7 @@
   const _locDirDisplay = {
     root: 'music/用户/歌单名/',
     data: 'data/music/用户/歌单名/',
+    cache: 'cache/用户/（共享云端预热）',
     custom: '自定义目录/歌单名/',
   }
 
@@ -1248,6 +1262,8 @@
     if (descEl) {
       if (newLoc === 'custom') {
         descEl.textContent = '切换为自定义目录模式后，新同步的歌曲将存储在您的自定义目录中。现有已下载歌曲不会移动，需手动整理。'
+      } else if (newLoc === 'cache') {
+        descEl.textContent = '切换为共享播放缓存模式后，已同步歌单的存量歌曲将迁入共享缓存与 OpenList 云端曲库（已备份歌曲云端直接归位、零重传），本地超出缓存配额的已校验文件将自动释放，手动下载目录中的其他歌曲保持不动。'
       } else {
         descEl.textContent = `所有已同步的歌曲文件将被移动到新的存储目录（${toLabel}），music_index.json 索引也会同步更新。迁移过程中请勿关闭页面。`
       }
