@@ -434,12 +434,17 @@ const getPreferredQuality = (username: string): string => {
 // ─────────────────────────────────────────────
 // 超时控制工具函数
 // ─────────────────────────────────────────────
-const withTimeout = <T>(promise: Promise<T>, timeoutMs: number, errorMsg: string): Promise<T> => {
+const withTimeout = <T>(run: (signal: AbortSignal) => Promise<T>, timeoutMs: number, errorMsg: string, parent?: AbortSignal): Promise<T> => {
+  const controller = new AbortController()
+  const signal = parent ? AbortSignal.any([parent, controller.signal]) : controller.signal
   let timer: NodeJS.Timeout
   return Promise.race([
-    promise,
+    run(signal),
     new Promise<T>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(errorMsg)), timeoutMs)
+      timer = setTimeout(() => {
+        reject(new Error(errorMsg))
+        controller.abort()
+      }, timeoutMs)
     })
   ]).finally(() => {
     clearTimeout(timer)
@@ -874,7 +879,8 @@ export const downloadSongToSubPath = async (
   metaOut?: DownloadSongMeta,
   policyOverride?: SyncResolvePolicy,
 ): Promise<'ok' | 'exists' | Error> => {
-  if (!_resolver) return new Error('Sync download resolver not initialized')
+  const resolver = _resolver
+  if (!resolver) return new Error('Sync download resolver not initialized')
 
   let syncData: ReturnType<typeof getSyncDownloadData>
   try {
@@ -887,7 +893,10 @@ export const downloadSongToSubPath = async (
       fallbackPriority: syncData.fallbackPriority || 'quality_first',
       strictMatch: syncData.strictMatch === true,
     }
-    const resolved = await withTimeout(_resolver(songInfo, quality, username, { ...resolvePolicy, signal }), RESOLVE_TIMEOUT_MS, `音源解析超时 (${RESOLVE_TIMEOUT_MS / 1000}s)`)
+    const resolved = await withTimeout(
+      resolveSignal => resolver(songInfo, quality, username, { ...resolvePolicy, signal: resolveSignal }),
+      RESOLVE_TIMEOUT_MS, `音源解析超时 (${RESOLVE_TIMEOUT_MS / 1000}s)`, signal
+    )
     if (signal?.aborted) return new Error('Aborted')
     if (!resolved?.url) return new Error('No download URL returned')
 
@@ -912,6 +921,18 @@ export const downloadSongToSubPath = async (
       ? fileCache.getSubPath(finalSongInfo, finalQuality, true, username)
       : ''
     const effectiveSubPath = innerSub ? `${subPath}/${innerSub}` : subPath
+    const download = (target: fileCache.DownloadProvenance) => withTimeout(
+      downloadSignal => fileCache.downloadAndCache(
+        finalSongInfo, resolved.url, finalQuality, username, downloadSignal, true, shouldCacheLyric, shouldEmbedLyric,
+        {
+          requestedSource: finalSongInfo.requestedSource || finalSongInfo.source,
+          downloadSource: finalSongInfo.downloadSource,
+          sourceName: finalSongInfo.sourceName,
+          ...target,
+        }
+      ),
+      DOWNLOAD_TIMEOUT_MS, `下载歌曲超时 (${DOWNLOAD_TIMEOUT_MS / 1000}s)`, signal
+    )
 
     // ── 场景 1：custom 模式 ── 直接下载至 customDir/{subPath}/{innerSub}，不走任何 staging 中转
     if (effectiveLoc === CACHE_LOCATION_CUSTOM) {
@@ -938,30 +959,11 @@ export const downloadSongToSubPath = async (
       touchGlobalLock()
 
       const completedHolder: { info: { filename: string; subPath: string; lyricFilename?: string; fullPath: string } | null } = { info: null }
-      await withTimeout(
-        fileCache.downloadAndCache(
-          finalSongInfo,
-          resolved.url,
-          finalQuality,
-          username,
-          signal,
-          true,
-          shouldCacheLyric,
-          shouldEmbedLyric,
-          {
-            requestedSource: finalSongInfo.requestedSource || finalSongInfo.source,
-            downloadSource: finalSongInfo.downloadSource,
-            sourceName: finalSongInfo.sourceName,
-            customTargetDir: targetDir,
-            subPathOverride: innerSub,
-            onComplete: (info) => {
-              completedHolder.info = info
-            },
-          }
-        ),
-        DOWNLOAD_TIMEOUT_MS,
-        `下载歌曲超时 (${DOWNLOAD_TIMEOUT_MS / 1000}s)`
-      )
+      await download({
+        customTargetDir: targetDir,
+        subPathOverride: innerSub,
+        onComplete: (info) => { completedHolder.info = info },
+      })
 
       touchGlobalLock()
       if (signal?.aborted) return new Error('Aborted')
@@ -1038,27 +1040,7 @@ export const downloadSongToSubPath = async (
 
     touchGlobalLock()
 
-    await withTimeout(
-      fileCache.downloadAndCache(
-        finalSongInfo,
-        resolved.url,
-        finalQuality,
-        username,
-        signal,
-        true,              // isOnlyDownload
-        shouldCacheLyric,  // cacheLyric (.lrc 文件)
-        shouldEmbedLyric,  // embedLyric (USLT 标签)
-        {
-          requestedSource: finalSongInfo.requestedSource || finalSongInfo.source,
-          downloadSource: finalSongInfo.downloadSource,
-          sourceName: finalSongInfo.sourceName,
-          subPathOverride: effectiveSubPath,
-          location: effectiveLoc,
-        }
-      ),
-      DOWNLOAD_TIMEOUT_MS,
-      `下载歌曲超时 (${DOWNLOAD_TIMEOUT_MS / 1000}s)`
-    )
+    await download({ subPathOverride: effectiveSubPath, location: effectiveLoc })
 
     touchGlobalLock()
     if (signal?.aborted) return new Error('Aborted')

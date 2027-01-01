@@ -18,7 +18,7 @@ import path from 'path'
 import http from 'http'
 import https from 'https'
 import crypto from 'crypto'
-import { PassThrough } from 'stream'
+import { PassThrough, pipeline } from 'stream'
 const { MusicTagger, MetaPicture } = require('music-tag-native')
 
 /**
@@ -4188,7 +4188,6 @@ const downloadAndCacheImpl = async (songInfo: any, url: string, quality?: string
             else if (contentType.includes('audio/wav')) headerExt = '.wav'
 
             fileStream = fs.createWriteStream(tempPath)
-            let writeFinished = false
             res.on('data', (chunk) => {
                 received += chunk.length
                 const now = Date.now()
@@ -4201,13 +4200,11 @@ const downloadAndCacheImpl = async (songInfo: any, url: string, quality?: string
                 cacheProgress.set(songKey, { progress, status: 'downloading', total, received, speed: currentSpeed, updatedAt: now })
             })
 
-            res.pipe(fileStream)
-            fileStream.on('finish', () => { writeFinished = true })
-            fileStream.on('close', async () => {
+            pipeline(res, fileStream, async (err) => {
                 if (settled) return
-                if (!writeFinished) {
+                if (err) {
                     safeUnlink(fileStream, tempPath)
-                    fail(new Error('Download stream closed before write finished'))
+                    fail(new Error(`下载中断: ${err.message}`, { cause: err }))
                     return
                 }
                 if (total > 0 && received < total) {
@@ -4226,6 +4223,7 @@ const downloadAndCacheImpl = async (songInfo: any, url: string, quality?: string
                     } catch (e) { }
                 }
 
+                if (settled) return
                 const inspection = inspectAudioFile(tempPath, quality)
                 ext = inspection.extension || ext
                 const actualQuality = inspection.quality || quality || 'unknown'
@@ -4471,7 +4469,6 @@ const downloadAndCacheImpl = async (songInfo: any, url: string, quality?: string
                     settle(() => { resolve(); void checkAndCleanupCache(username) })
                 })
             })
-            fileStream.on('error', (err) => { safeUnlink(fileStream, tempPath); fail(err) })
         })
         req.on('error', (err) => { safeUnlink(fileStream, tempPath); fail(err) })
         req.setTimeout(30000, () => {
