@@ -136,7 +136,8 @@ async function probeTrack(url, expected, timeoutMs, song) {
 async function usableCloudTrack(url, seconds, quality, song) {
     if (!seconds) return false;
     const { probeReturnedMusicUrl } = require('../sources/userApi');
-    const hit = await probeReturnedMusicUrl(url, quality, 'OpenList', { seconds, song });
+    // 网盘代理直链冷启动 Range 探测常需 2-3 秒，放宽至 6 秒避免误判回源在线接口。
+    const hit = await probeReturnedMusicUrl(url, quality, 'OpenList', { seconds, song, timeoutMs: 6000 });
     return hit.ok && !hit.isLossyDowngrade;
 }
 
