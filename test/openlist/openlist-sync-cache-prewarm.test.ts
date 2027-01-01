@@ -970,3 +970,171 @@ test('03: 大歌单慢速上传时施加背压暂停新下载、放行后自动�
   assert.equal(resolvedOrder.length, 0, 'must not download new tracks when free disk < 10 GiB')
   assert.match(syncDownloadTask.getSyncDownloadData('joylae').lastSyncResult || '', /磁盘空间不足|10 GiB/)
 })
+
+test('04: 存量同步歌单切换至 cache 零重传远端归位、回填完整索引、释放超额本地并隔离手动下载歌曲', async t => {
+  // Set small 1 MiB cache quota so migrated verified files exceeding 1 MiB get evicted automatically
+  const { dataPath, mockOpenList } = await createSandbox(t, {
+    'backup.openlist.types': ['music'],
+    'user.enableCacheSizeLimit': true,
+    'user.cacheSizeLimit': 1,
+    'openlist.userBackups': JSON.stringify([
+      { user: 'joylae', enabled: true, backupCache: true, backupDownload: true, backupSnapshot: false, mode: 'upload' },
+    ]),
+  })
+
+  const musicDir = fileCache.getCacheDir('joylae', true, 'data')
+  const cacheDir = fileCache.getCacheDir('joylae', false, 'data')
+  const dailyDir = path.join(musicDir, '每日推荐')
+  const kidsDir = path.join(musicDir, '快乐儿歌')
+  fs.mkdirSync(dailyDir, { recursive: true })
+  fs.mkdirSync(kidsDir, { recursive: true })
+  fs.mkdirSync(cacheDir, { recursive: true })
+
+  // 1) Manual download in music root -> MUST remain untouched!
+  const bufManual = makeAudioFixture({ ext: 'flac', durationSec: 8, title: '手动收藏曲', artist: '收藏歌手', album: '收藏专辑' })
+  const manualName = '手动收藏曲 - 收藏歌手 - flac - 收藏专辑.flac'
+  const manualPath = path.join(musicDir, manualName)
+  fs.writeFileSync(manualPath, bufManual)
+  fileCache.indexManager.update('joylae', {
+    id: 'tx_manual1', songmid: 'manual1', source: 'tx', name: '手动收藏曲', singer: '收藏歌手', album: '收藏专辑',
+    interval: '00:08', quality: 'flac', filename: manualName, subPath: '', folder: 'music', mtime: Date.now() - 50000, size: bufManual.length, ext: 'flac',
+  }, 'music', 'data')
+
+  // 2) Legacy verified _system/data synced track in 每日推荐 (with .lrc sidecar, NO songmid/source/quality in DB!)
+  const bufDaily1 = makeAudioFixture({ ext: 'flac', durationSec: 8, title: '存量日推一', artist: '歌手日一', album: '专辑日一' })
+  const daily1Base = '存量日推一 - 歌手日一 - flac - 专辑日一'
+  const daily1Rel = `每日推荐/${daily1Base}.flac`
+  const daily1Path = path.join(musicDir, daily1Rel)
+  const daily1LrcRel = `每日推荐/${daily1Base}.lrc`
+  const daily1LrcPath = path.join(musicDir, daily1LrcRel)
+  fs.writeFileSync(daily1Path, bufDaily1)
+  fs.writeFileSync(daily1LrcPath, '[00:00.00]存量歌词内容')
+  fileCache.indexManager.update('joylae', {
+    id: 'wy_legacy1', songmid: 'legacy1', source: 'wy', name: '存量日推一', singer: '歌手日一', album: '专辑日一',
+    interval: '00:08', quality: 'flac', filename: daily1Rel, subPath: '每日推荐', lyricFilename: daily1LrcRel, hasLyric: true,
+    folder: 'music', mtime: Date.now() - 40000, size: bufDaily1.length, ext: 'flac',
+  }, 'music', 'data')
+  const oldDailyRemote = `/lx/_data/music/joylae/${daily1Rel}`
+  const oldDailyLrcRemote = `/lx/_data/music/joylae/${daily1LrcRel}`
+  mockOpenList.remote.set(oldDailyRemote, { body: bufDaily1, modified: new Date().toISOString() })
+  mockOpenList.remote.set(oldDailyLrcRemote, { body: Buffer.from('[00:00.00]存量歌词内容'), modified: new Date().toISOString() })
+  const oldRow1 = openlistBackupDb.upsertBackupFile({
+    user: '_system', folderType: 'data', localPath: daily1Path, remotePath: oldDailyRemote,
+    size: bufDaily1.length, name: `music/joylae/${daily1Rel}`, mode: 'upload', status: 'verified', direction: 'upload',
+  })
+  openlistBackupDb.setBackupStatus(oldRow1.id, 'verified', { size: bufDaily1.length })
+  const oldLrcRow1 = openlistBackupDb.upsertBackupFile({
+    user: '_system', folderType: 'data', localPath: daily1LrcPath, remotePath: oldDailyLrcRemote,
+    size: Buffer.byteLength('[00:00.00]存量歌词内容'), name: `music/joylae/${daily1LrcRel}`, mode: 'upload', status: 'verified', direction: 'upload',
+  })
+  openlistBackupDb.setBackupStatus(oldLrcRow1.id, 'verified', { size: Buffer.byteLength('[00:00.00]存量歌词内容') })
+
+  // 3) Legacy verified _system/data synced track in 快乐儿歌 (pushing total migrated size > 1 MiB quota!)
+  const bufKids1 = makeAudioFixture({ ext: 'flac', durationSec: 8, title: '存量儿歌一', artist: '歌手儿一', album: '专辑儿一' })
+  const kids1Base = '存量儿歌一 - 歌手儿一 - flac - 专辑儿一'
+  const kids1Rel = `快乐儿歌/${kids1Base}.flac`
+  const kids1Path = path.join(musicDir, kids1Rel)
+  fs.writeFileSync(kids1Path, bufKids1)
+  fileCache.indexManager.update('joylae', {
+    id: 'kw_kids1', songmid: 'kids1', source: 'kw', name: '存量儿歌一', singer: '歌手儿一', album: '专辑儿一',
+    interval: '00:08', quality: 'flac', filename: kids1Rel, subPath: '快乐儿歌',
+    folder: 'music', mtime: Date.now() - 30000, size: bufKids1.length, ext: 'flac',
+  }, 'music', 'data')
+  const oldKidsRemote = `/lx/_data/music/joylae/${kids1Rel}`
+  mockOpenList.remote.set(oldKidsRemote, { body: bufKids1, modified: new Date().toISOString() })
+  const oldRow2 = openlistBackupDb.upsertBackupFile({
+    user: '_system', folderType: 'data', localPath: kids1Path, remotePath: oldKidsRemote,
+    size: bufKids1.length, name: `music/joylae/${kids1Rel}`, mode: 'upload', status: 'verified', direction: 'upload',
+  })
+  openlistBackupDb.setBackupStatus(oldRow2.id, 'verified', { size: bufKids1.length })
+
+  // 4) Unuploaded local track in 快乐儿歌 -> MUST move into cache/ and queue for OpenList upload!
+  const bufUnuploaded = makeAudioFixture({ ext: 'mp3', durationSec: 8, title: '未上云儿歌', artist: '歌手儿二', album: '专辑儿二' })
+  const unupBase = '未上云儿歌 - 歌手儿二 - 320k - 专辑儿二'
+  const unupRel = `快乐儿歌/${unupBase}.mp3`
+  const unupPath = path.join(musicDir, unupRel)
+  fs.writeFileSync(unupPath, bufUnuploaded)
+  fileCache.indexManager.update('joylae', {
+    id: 'tx_unup1', songmid: 'unup1', source: 'tx', name: '未上云儿歌', singer: '歌手儿二', album: '专辑儿二',
+    interval: '00:08', quality: '320k', filename: unupRel, subPath: '快乐儿歌',
+    folder: 'music', mtime: Date.now() - 10000, size: bufUnuploaded.length, ext: 'mp3',
+  }, 'music', 'data')
+
+  const userSpace = getUserSpace('joylae')
+  await userSpace.listManage.listDataManage.listDataOverwrite({
+    defaultList: [], loveList: [],
+    userList: [
+      { id: 'pl_daily', name: '每日推荐', source: 'tx', list: [{ id: 'wy_legacy1', songmid: 'legacy1', source: 'wy', name: '存量日推一', singer: '歌手日一', interval: '00:08' }] },
+      { id: 'pl_kids', name: '快乐儿歌', source: 'tx', list: [
+        { id: 'kw_kids1', songmid: 'kids1', source: 'kw', name: '存量儿歌一', singer: '歌手儿一', interval: '00:08' },
+        { id: 'tx_unup1', songmid: 'unup1', source: 'tx', name: '未上云儿歌', singer: '歌手儿二', interval: '00:08' },
+      ] },
+    ],
+  })
+
+  syncDownloadTask.saveSyncDownloadData('joylae', {
+    enabled: true, preferredQuality: 'flac', storageLocation: 'data',
+    downloadLyric: true, embedLyric: false, skipExisting: true,
+    playlists: {
+      pl_daily: { enabled: true, lastSyncTime: null, failedSongs: [] },
+      pl_kids: { enabled: true, lastSyncTime: null, failedSongs: [] },
+    },
+    lastSyncTime: null, lastSyncResult: null,
+  })
+
+  const res = await syncDownloadTask.migrateSyncStorage('joylae', 'cache')
+  assert.equal(res.moved, 3)
+  assert.equal(res.errors, 0)
+  await waitForOpenListIdle()
+  await openlistBackup.verifyPending()
+  await new Promise(r => setTimeout(r, 200))
+
+  // Zero re-uploads for the 2 already-backed-up legacy songs; ONLY the 1 unuploaded song uploaded!
+  assert.deepEqual(mockOpenList.uploads, [`/lx/joylae/cache/${unupBase}.mp3`], 'already-backed-up songs must use remote move with 0 re-uploads')
+  assert.ok(mockOpenList.moves.length >= 2, 'expected remote move ops for legacy verified files')
+  assert.ok(mockOpenList.remote.has(`/lx/joylae/cache/${daily1Base}.flac`))
+  assert.ok(mockOpenList.remote.has(`/lx/joylae/cache/${daily1Base}.lrc`))
+  assert.ok(mockOpenList.remote.has(`/lx/joylae/cache/${kids1Base}.flac`))
+  assert.ok(mockOpenList.remote.has(`/lx/joylae/cache/${unupBase}.mp3`))
+  assert.equal(mockOpenList.remote.has(oldDailyRemote), false, 'old _data remote audio should be moved, not copied')
+  assert.equal(mockOpenList.remote.has(oldKidsRemote), false, 'old _data remote audio should be moved, not copied')
+
+  // SQLite rows in joylae/cache have full songmid / source / quality / cache_metadata, and old _system/data rows soft-deleted
+  const newDailyRow = openlistBackupDb.getBackupByLocalPath('joylae', 'cache', path.join(cacheDir, `${daily1Base}.flac`))
+  assert.equal(newDailyRow?.status, 'verified')
+  assert.equal(newDailyRow?.source, 'wy')
+  assert.equal(newDailyRow?.songmid, 'wy_legacy1')
+  assert.equal(newDailyRow?.quality, 'flac')
+  assert.ok(newDailyRow?.cache_metadata && JSON.parse(newDailyRow.cache_metadata).name === '存量日推一')
+  assert.ok(openlistBackupDb.getBackupById(oldRow1.id)?.deleted_at, 'old _system/data row must be soft-deleted')
+  assert.ok(openlistBackupDb.getBackupById(oldRow2.id)?.deleted_at, 'old _system/data row must be soft-deleted')
+
+  // Old playlist subdirs cleaned; manual download in music root untouched!
+  assert.equal(fs.existsSync(dailyDir), false, 'empty 每日推荐 dir must be cleaned')
+  assert.equal(fs.existsSync(kidsDir), false, 'empty 快乐儿歌 dir must be cleaned')
+  assert.ok(fs.existsSync(manualPath), 'manual download in music root must stay untouched')
+  const remainingMusicItems = fileCache.indexManager.getAll('joylae', 'music', 'data')
+  assert.equal(remainingMusicItems.length, 1)
+  assert.equal(remainingMusicItems[0].id, 'tx_manual1')
+
+  // Local cache converged under 1 MiB quota
+  const localCacheBytes = totalAudioBytesInDir(cacheDir)
+  assert.ok(localCacheBytes <= 1 * 1024 * 1024, `expected migrated local cache <= 1 MiB, got ${localCacheBytes}`)
+
+  // Persist storageLocation='cache' & verify idempotent re-run does nothing and next sync resolves 0 songs!
+  const cfg = syncDownloadTask.getSyncDownloadData('joylae')
+  cfg.storageLocation = 'cache'
+  syncDownloadTask.saveSyncDownloadData('joylae', cfg)
+  const res2 = await syncDownloadTask.migrateSyncStorage('joylae', 'cache')
+  assert.equal(res2.moved, 0)
+  assert.equal(res2.errors, 0)
+
+  let resolverCallsAfterMigration = 0
+  syncDownloadTask.setSongResolver(async () => {
+    resolverCallsAfterMigration++
+    throw new Error('must not resolve online after migration to cache')
+  })
+  await syncDownloadTask.triggerUserSync('joylae')
+  await waitForSyncDone('joylae')
+  assert.equal(resolverCallsAfterMigration, 0)
+})

@@ -656,6 +656,177 @@ export const migrateSyncStorage = async (
 
   let moved = 0, skipped = 0, errors = 0
 
+  // ── 场景 E：切入共享播放缓存（cache）── 仅迁移同步歌单子目录，远端零重传归位并释放超额本地 ──
+  if (targetLocStr === CACHE_LOCATION_SHARED) {
+    const configuredListIds = new Set<string>(Object.keys(syncData.playlists || {}))
+    const playlistSubPaths = new Set<string>(enabledSubPaths)
+    if (configuredListIds.size > 0) {
+      for (const pl of Object.values(syncData.playlists || {}) as any[]) {
+        const raw = String(pl?.subPath || pl?.folderName || pl?.name || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+        if (raw) playlistSubPaths.add(raw)
+      }
+      try {
+        const userSpace = getUserSpace(username)
+        const listData = await userSpace.listManage.getListData()
+        for (const l of (listData?.userList ?? [])) {
+          if (configuredListIds.has(l.id)) {
+            const dirName = sanitizeDirName(l.name || l.id)
+            if (dirName) playlistSubPaths.add(dirName)
+          }
+        }
+      } catch { /* ignore */ }
+    }
+    if (playlistSubPaths.size === 0) {
+      return { moved: 0, skipped: 0, errors: 0, message: '暂无已配置的同步歌单目录，无需迁移' }
+    }
+
+    const isFromCustom = currentLoc === CACHE_LOCATION_CUSTOM
+    const srcDir = isFromCustom ? (oldCustomDir || configuredCustomDir) : fileCache.getCacheDir(username, true, currentLoc)
+    if (!srcDir) {
+      return { moved: 0, skipped: 0, errors: 0, message: '源同步目录不可用，跳过迁移' }
+    }
+
+    const customIndex = isFromCustom ? loadCustomSyncIndex(srcDir, username) : null
+    const srcItems = isFromCustom
+      ? Array.from(customIndex!.values())
+      : fileCache.indexManager.getAll(username, 'music', currentLoc)
+
+    const userCacheLoc = fileCache.getUserCacheLocation(username)
+    const dstCacheDir = fileCache.getCacheDir(username, false, userCacheLoc)
+    if (!fs.existsSync(dstCacheDir)) fs.mkdirSync(dstCacheDir, { recursive: true })
+
+    const openlistBackup = require('../openlist/openlistBackup') as typeof import('../openlist/openlistBackup')
+    let remoteMoved = 0
+    let queuedUpload = 0
+    const migratedSrcFilenames = new Set<string>()
+
+    for (const item of srcItems) {
+      const normalizedRel = String(item.filename || '').replace(/\\/g, '/')
+      const sep = normalizedRel.indexOf('/')
+      const topDir = sep > 0 ? normalizedRel.substring(0, sep) : ''
+      if (!topDir || !playlistSubPaths.has(topDir)) {
+        skipped++
+        continue
+      }
+
+      try {
+        const srcFile = path.join(srcDir, item.filename)
+        const ext = path.extname(item.filename) || (item.ext ? `.${item.ext}` : '.mp3')
+        const baseName = fileCache.getFileName(item, item.quality, false, username)
+        const targetFilename = `${baseName}${ext}`
+        const dstCachePath = path.join(dstCacheDir, targetFilename)
+
+        let srcLyricPath: string | undefined
+        if (item.lyricFilename) {
+          const cand = path.join(srcDir, item.lyricFilename)
+          if (fs.existsSync(cand)) srcLyricPath = cand
+        }
+        if (!srcLyricPath && fs.existsSync(srcFile)) {
+          const cand = srcFile.replace(/\.[^.]+$/, '.lrc')
+          if (fs.existsSync(cand)) srcLyricPath = cand
+        }
+        const dstLyricFilename = srcLyricPath ? targetFilename.replace(/\.[^.]+$/, '.lrc') : undefined
+        const dstLyricPath = dstLyricFilename ? path.join(dstCacheDir, dstLyricFilename) : undefined
+
+        const cacheItem: fileCache.CacheItem = {
+          ...item,
+          filename: targetFilename,
+          subPath: '',
+          folder: 'cache',
+          lyricFilename: dstLyricFilename,
+          hasLyric: Boolean(dstLyricFilename),
+        }
+
+        const cloudRes = await openlistBackup.migrateBackupRecordToCache({
+          user: username,
+          srcLocalPath: srcFile,
+          dstCacheLocalPath: dstCachePath,
+          targetFilename,
+          cacheItem,
+          srcLyricPath,
+          dstLyricLocalPath: dstLyricPath,
+        })
+
+        const hadLocal = fs.existsSync(srcFile)
+        if (!hadLocal && cloudRes.outcome === 'needs_upload') {
+          skipped++
+          continue
+        }
+
+        if (hadLocal) {
+          if (!fs.existsSync(dstCachePath)) {
+            safeMove(srcFile, dstCachePath)
+          } else {
+            try { fs.unlinkSync(srcFile) } catch { /* ignore */ }
+          }
+          if (srcLyricPath && dstLyricPath && fs.existsSync(srcLyricPath)) {
+            if (!fs.existsSync(dstLyricPath)) {
+              try { safeMove(srcLyricPath, dstLyricPath) } catch { /* ignore */ }
+            } else {
+              try { fs.unlinkSync(srcLyricPath) } catch { /* ignore */ }
+            }
+          }
+          if (fs.existsSync(dstCachePath)) {
+            fileCache.indexManager.update(username, cacheItem, 'cache', userCacheLoc)
+          }
+          fileCache.cleanEmptyParentDirs(srcFile, srcDir)
+        }
+
+        if (cloudRes.outcome === 'remote_moved' || cloudRes.outcome === 'reused_remote') {
+          remoteMoved++
+        } else if (cloudRes.outcome === 'needs_upload' && fs.existsSync(dstCachePath)) {
+          queuedUpload++
+          openlistBackup.onFileCached(username, 'cache', dstCachePath, {
+            source: cacheItem.source,
+            songmid: cacheItem.id,
+            quality: cacheItem.quality,
+            origin: 'platform',
+            explicit: true,
+          })
+        }
+
+        migratedSrcFilenames.add(item.filename)
+        moved++
+      } catch (e: any) {
+        syncLog.warn(`[同步下载] 迁移歌曲至共享缓存失败 (${item.filename}):`, e?.message || e)
+        errors++
+      }
+    }
+
+    if (migratedSrcFilenames.size > 0) {
+      if (isFromCustom && customIndex) {
+        for (const [k, v] of Array.from(customIndex.entries())) {
+          if (migratedSrcFilenames.has(v.filename)) customIndex.delete(k)
+        }
+        saveCustomSyncIndex(srcDir, customIndex, username)
+        delete syncData.lastCustomMusicDir
+        saveSyncDownloadData(username, syncData)
+      } else {
+        for (const rel of migratedSrcFilenames) {
+          fileCache.indexManager.removeByFilename(username, rel, 'music', currentLoc)
+        }
+      }
+    }
+
+    await fileCache.checkAndCleanupCache(username)
+    return {
+      moved,
+      skipped,
+      errors,
+      message: `迁移完成：已将 ${moved} 首同步歌单歌曲迁入共享播放缓存（云端归位 ${remoteMoved} 首，排队补传 ${queuedUpload} 首），跳过 ${skipped} 首，失败 ${errors} 首`,
+    }
+  }
+
+  // ── 场景 F：从共享播放缓存（cache）切回独立目录 ── 不破坏共享缓存与云端备份 ──
+  if (currentLoc === CACHE_LOCATION_SHARED) {
+    return {
+      moved: 0,
+      skipped: 0,
+      errors: 0,
+      message: '已切换离开共享播放缓存模式，现有播放缓存与云端备份保持不变，后续同步将写入目标目录',
+    }
+  }
+
   // ── 场景 A：root ↔ data（均走 fileCache.indexManager）──────────────────────
   if (currentLoc !== CACHE_LOCATION_CUSTOM && currentLoc !== CACHE_LOCATION_SHARED && targetLocStr !== CACHE_LOCATION_CUSTOM && targetLocStr !== CACHE_LOCATION_SHARED) {
     const srcDir = fileCache.getCacheDir(username, true, currentLoc)

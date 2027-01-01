@@ -159,6 +159,7 @@ import {
   upsertBackupFile,
   setBackupStatus,
   updateBackupTrackMetadata,
+  softDeleteBackupRow,
   getBackupDbRevision,
   bumpBackupDbRevision,
   getBackupByLocalPath,
@@ -2776,6 +2777,167 @@ export async function reconcileLocalMoves(
   }
 
   return result
+}
+
+export interface MigrateBackupToCacheParams {
+  user: string
+  srcLocalPath: string
+  dstCacheLocalPath: string
+  targetFilename: string
+  cacheItem: any
+  srcLyricPath?: string
+  dstLyricLocalPath?: string
+}
+
+export async function migrateBackupRecordToCache(
+  params: MigrateBackupToCacheParams,
+): Promise<{ outcome: 'remote_moved' | 'reused_remote' | 'needs_upload' | 'skipped'; remotePath?: string }> {
+  const { user, srcLocalPath, dstCacheLocalPath, targetFilename, cacheItem, srcLyricPath, dstLyricLocalPath } = params
+  const dbUser = normalizeUser(user)
+  const cfg = getConfig()
+  ensureBackupTables()
+
+  const srcRow = getBackupByLocalPath(dbUser, 'music', srcLocalPath)
+    || getBackupByLocalPath('_system', 'data', srcLocalPath)
+  const srcLrcDataRow = srcLyricPath ? getBackupByLocalPath('_system', 'data', srcLyricPath) : null
+  const isCloudReady = Boolean(
+    srcRow
+    && !srcRow.deleted_at
+    && ['completed', 'verified'].includes(srcRow.status)
+    && !(srcRow.cloud_missing_count > 0)
+    && srcRow.remote_path,
+  )
+
+  const cl = getClient()
+  const entry = cfg.userBackups.find(u => u.user === dbUser && u.enabled)
+  if (!isCloudReady || !srcRow || !cl || !cfg.enable || !folderEnabled(dbUser, 'cache', cfg)) {
+    if (srcRow && !srcRow.deleted_at) {
+      softDeleteBackupRow(srcRow.id)
+      softDeleteLocalFile(srcRow.user, srcLocalPath)
+    }
+    if (srcLrcDataRow && !srcLrcDataRow.deleted_at) {
+      softDeleteBackupRow(srcLrcDataRow.id)
+      if (srcLyricPath) softDeleteLocalFile(srcLrcDataRow.user, srcLyricPath)
+    }
+    return { outcome: 'needs_upload' }
+  }
+
+  const dstRemotePath = cl.resolveRemotePath(`${dbUser}/cache/${targetFilename}`)
+  let dstInfo: Awaited<ReturnType<OpenListClient['getFileInfo']>> | null = null
+  try { dstInfo = await cl.getFileInfo(dstRemotePath) } catch (e) {
+    if (!(e instanceof OpenListNotFoundError)) throw e
+  }
+  let srcInfo: Awaited<ReturnType<OpenListClient['getFileInfo']>> | null = null
+  if (srcRow.remote_path !== dstRemotePath) {
+    try { srcInfo = await cl.getFileInfo(srcRow.remote_path) } catch (e) {
+      if (!(e instanceof OpenListNotFoundError)) throw e
+    }
+  } else {
+    srcInfo = dstInfo
+  }
+
+  let localSize: number | null = srcRow.size ?? null
+  let localHash: string | null = srcRow.local_hash ?? null
+  if (fs.existsSync(srcLocalPath)) {
+    try {
+      const st = fs.statSync(srcLocalPath)
+      if (localSize == null) localSize = st.size
+      if (!localHash) localHash = hashFile(srcLocalPath)
+    } catch { /* ignore */ }
+  }
+
+  let outcome: 'remote_moved' | 'reused_remote'
+  let finalInfo = dstInfo
+  if (dstInfo && (localSize == null || dstInfo.size == null || dstInfo.size === localSize)) {
+    outcome = 'reused_remote'
+    finalInfo = dstInfo
+  } else if (!dstInfo && srcInfo) {
+    await moveRemotePathSafely(cl, srcRow.remote_path, dstRemotePath)
+    outcome = 'remote_moved'
+    finalInfo = srcInfo
+  } else {
+    softDeleteBackupRow(srcRow.id)
+    softDeleteLocalFile(srcRow.user, srcLocalPath)
+    if (srcLrcDataRow && !srcLrcDataRow.deleted_at) {
+      softDeleteBackupRow(srcLrcDataRow.id)
+      if (srcLyricPath) softDeleteLocalFile(srcLrcDataRow.user, srcLyricPath)
+    }
+    return { outcome: 'needs_upload' }
+  }
+
+  const finalSize = finalInfo?.size ?? localSize ?? cacheItem?.size ?? null
+  const mode = entry ? effectiveMode(entry, cfg) : 'upload'
+  const newRow = upsertBackupFile({
+    user: dbUser,
+    folderType: 'cache',
+    localPath: dstCacheLocalPath,
+    remotePath: dstRemotePath,
+    size: finalSize,
+    name: path.basename(dstCacheLocalPath),
+    source: cacheItem?.source || srcRow.source || null,
+    songmid: cacheItem?.id || cacheItem?.songmid || srcRow.songmid || null,
+    quality: cacheItem?.quality || srcRow.quality || null,
+    mode,
+    status: 'verified',
+    direction: 'upload',
+    cacheMetadata: sanitizeCacheMetadata(cacheItem) || srcRow.cache_metadata || null,
+  })
+  setBackupStatus(newRow.id, 'verified', {
+    size: finalSize,
+    remotePath: dstRemotePath,
+    localHash,
+    remoteMtime: parseMod(finalInfo?.modified) ?? srcRow.remote_mtime,
+    localMtime: cacheItem?.mtime ?? srcRow.local_mtime,
+    error: null,
+    retryCount: 0,
+    cloudMissingCount: 0,
+  })
+
+  if (srcLyricPath && dstLyricLocalPath) {
+    const dstLrcRemote = cl.resolveRemotePath(`${dbUser}/cache/${path.basename(dstLyricLocalPath)}`)
+    const oldAtts = listAttachments(srcRow.id)
+    const oldLrcAtt = oldAtts.find(a =>
+      a.category === 'lyric'
+      && (!a.local_path || normFsComparePath(a.local_path) === normFsComparePath(srcLyricPath)),
+    )
+    const oldLrcRemote = oldLrcAtt?.remote_path || (srcLrcDataRow && !srcLrcDataRow.deleted_at ? srcLrcDataRow.remote_path : null)
+    if (oldLrcRemote) {
+      let dstLrcExists = false
+      try { await cl.getFileInfo(dstLrcRemote); dstLrcExists = true } catch (e) {
+        if (!(e instanceof OpenListNotFoundError)) throw e
+      }
+      if (!dstLrcExists) {
+        let oldLrcExists = false
+        try { await cl.getFileInfo(oldLrcRemote); oldLrcExists = true } catch (e) {
+          if (!(e instanceof OpenListNotFoundError)) throw e
+        }
+        if (oldLrcExists) {
+          await moveRemotePathSafely(cl, oldLrcRemote, dstLrcRemote)
+        }
+      }
+      const lrcSize = oldLrcAtt?.size ?? srcLrcDataRow?.size ?? (fs.existsSync(srcLyricPath) ? fs.statSync(srcLyricPath).size : null)
+      const lrcHash = oldLrcAtt?.local_hash ?? srcLrcDataRow?.local_hash ?? (fs.existsSync(srcLyricPath) ? hashFile(srcLyricPath) : null)
+      const migratedAtt = upsertAttachment({
+        backupFileId: newRow.id,
+        user: dbUser,
+        folderType: 'cache',
+        localPath: dstLyricLocalPath,
+        remotePath: dstLrcRemote,
+        category: 'lyric',
+        size: lrcSize,
+        status: 'verified',
+      })
+      setAttachmentStatus(migratedAtt.id, 'verified', { size: lrcSize, localHash: lrcHash })
+    }
+    if (srcLrcDataRow && !srcLrcDataRow.deleted_at) {
+      softDeleteBackupRow(srcLrcDataRow.id)
+      softDeleteLocalFile(srcLrcDataRow.user, srcLyricPath)
+    }
+  }
+
+  softDeleteBackupRow(srcRow.id)
+  softDeleteLocalFile(srcRow.user, srcLocalPath)
+  return { outcome, remotePath: dstRemotePath }
 }
 
 /**
