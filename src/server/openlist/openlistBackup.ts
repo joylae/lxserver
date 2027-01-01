@@ -146,7 +146,7 @@ export async function getOpenlistRecoveryHistory() {
 }
 
 import { OpenListClient, OpenListNotFoundError } from './openlistClient'
-import { registerOpenListCacheFile, unregisterOpenListCacheFile, getCacheDir, getIndexItemByFilename, findCachedFilesBySongId, getUserNamingPattern, getUserCustomNamingTemplate } from '@/server/music/fileCache'
+import { registerOpenListCacheFile, unregisterOpenListCacheFile, getCacheDir, getIndexItemByFilename, findCachedFilesBySongId, getUserNamingPattern, getUserCustomNamingTemplate, getFileName, getSubPath, parseDurationSeconds } from '@/server/music/fileCache'
 import { parseCloudFilename } from './openlistFilenameParser'
 import { callUserApiGetMusicUrl } from '@/server/sources/userApi'
 import { getUserDirname } from '@/user/data'
@@ -157,6 +157,9 @@ import {
   ensureBackupTables,
   upsertBackupFile,
   setBackupStatus,
+  updateBackupTrackMetadata,
+  getBackupDbRevision,
+  bumpBackupDbRevision,
   getBackupByLocalPath,
   listBackupByStatus,
   listAllBackups,
@@ -179,7 +182,7 @@ import {
   linkAttachment,
   unlinkAttachment,
 } from './openlistBackupDb'
-import type { BackupStatus } from './openlistBackupDb'
+import type { BackupFileRow, BackupStatus } from './openlistBackupDb'
 
 type SyncMode = 'upload-delete' | 'upload' | 'sync' | 'download'
 
@@ -435,39 +438,72 @@ function folderEnabled(user: string, folder: string, cfg = getConfig()): boolean
   return folder === 'cache' ? ((global.lx.config as any)['backup.openlist.types'] !== undefined ? entry.backupCache === true : entry.backupCache !== false) : folder === 'music' ? entry.backupDownload !== false : entry.backupSnapshot !== false
 }
 
+function hasExplicitUserMusicBackup(user: string, cfg = getConfig()): boolean {
+  const dbUser = normalizeUser(user)
+  const entry = cfg.userBackups.find(u => u.user === dbUser && u.enabled)
+  return entry?.backupDownload === true
+}
+
 /**
  * 统一数据备份模式（backup.openlist.types 已定义）下，仍按「用户目录」上传的文件夹：
  * - cache 始终沿用 backupCache 开关；
- * - music 仅在备份类型勾选 music 时启用，否则只备份统一媒体库（data/music），避免误把用户下载目录搬上云。
+ * - music 在用户显式开启 backupDownload 或备份类型勾选 music 时启用。
  * 未定义 types 时走旧模型，cache 与 music 都参与。
  */
-function userFolderSyncEnabled(folderType: 'cache' | 'music'): boolean {
+function userFolderSyncEnabled(folderType: 'cache' | 'music', user?: string, cfg = getConfig()): boolean {
   if ((global.lx.config as any)['backup.openlist.types'] === undefined) return true
   if (folderType === 'cache') return true
+  if (user && hasExplicitUserMusicBackup(user, cfg)) return true
   return getBackupTypes('openlist', global.lx.config as any).includes('music')
 }
 
 /**
- * 统一数据备份模式下，用户音乐目录若位于 dataPath/music 内，已由统一备份覆盖，不能再按用户目录重复上传一份。
- * 旧模型（未定义 backup.openlist.types）不做此跳过，否则 dataPath 与音乐根重合的部署会完全不上传音乐。
+ * 统一数据备份模式下，用户音乐目录若位于 dataPath/music 内且未显式开启用户级 backupDownload，
+ * 由统一数据备份覆盖，避免重复上传一份；若用户显式开启 backupDownload，优先走带完整曲目索引的用户级 music 通道。
  */
-function musicDirCoveredByDataBackup(dir: string): boolean {
+function musicDirCoveredByDataBackup(dir: string, user?: string, cfg = getConfig()): boolean {
   if ((global.lx.config as any)['backup.openlist.types'] === undefined) return false
+  if (user && hasExplicitUserMusicBackup(user, cfg)) return false
   return isSubPath(path.resolve(dir), path.resolve(global.lx.dataPath, 'music'))
+}
+
+function stripInlineImages(value: any): any {
+  if (typeof value === 'string') return /^data:image\//i.test(value) ? '' : value
+  if (Array.isArray(value)) return value.map(stripInlineImages)
+  if (!value || typeof value !== 'object') return value
+  const out: Record<string, any> = {}
+  for (const [k, v] of Object.entries(value)) {
+    if (typeof v === 'string' && /^data:image\//i.test(v)) continue
+    out[k] = stripInlineImages(v)
+  }
+  return out
+}
+
+export function sanitizeCacheMetadata(item: any): string | null {
+  if (!item || typeof item !== 'object') return null
+  try {
+    return JSON.stringify(stripInlineImages(item))
+  } catch {
+    return null
+  }
 }
 
 function rowEnabled(row: any, cfg = getConfig()): boolean {
   if (row.folder_type === 'data') {
     const relative = row.remote_path.split('/_data/')[1]
     const type = relative ? backupType(relative) : null
+    if (type === 'music') {
+      const owner = displayBackupUser(row)
+      if (owner && owner !== '_system' && hasExplicitUserMusicBackup(owner, cfg)) return false
+    }
     return cfg.enable && row.user === '_system' && !!type && getBackupTypes('openlist', global.lx.config as any).includes(type)
   }
   if (row.folder_type === 'list') {
     return cfg.enable && ((global.lx.config as any)['backup.openlist.types'] === undefined || getBackupTypes('openlist', global.lx.config as any).includes('snapshots'))
   }
-  // 启用统一数据备份后，data/system 只走统一备份；cache 与勾选了 music 的用户下载目录仍走上传即删策略。
+  // 启用统一数据备份后，data/system 只走统一备份；cache 与已启用 music 通道的用户下载目录仍走用户级策略。
   if ((global.lx.config as any)['backup.openlist.types'] !== undefined && row.folder_type !== 'cache'
-    && !(row.folder_type === 'music' && userFolderSyncEnabled('music'))) return false
+    && !(row.folder_type === 'music' && userFolderSyncEnabled('music', row.user, cfg))) return false
   return cfg.enable && folderEnabled(row.user, row.folder_type, cfg)
 }
 
@@ -875,6 +911,341 @@ function isEquivalentQuality(a?: string | null, b?: string | null): boolean {
   return norm(a) === norm(b)
 }
 
+const CLOUD_QUALITY_RANK: Record<string, number> = {
+  '128k': 1,
+  '192k': 2,
+  '320k': 3,
+  'flac': 4,
+  'flac24bit': 5,
+  'hires': 5,
+  'dolby': 6,
+  'sky': 6,
+  'atmos': 7,
+  'atmos_plus': 8,
+  'master': 9,
+}
+
+function cloudQualityRank(quality?: string | null): number {
+  if (!quality) return 0
+  return CLOUD_QUALITY_RANK[quality] ?? 0
+}
+
+function isSpatialQuality(quality?: string | null): boolean {
+  return quality === 'atmos' || quality === 'atmos_plus'
+}
+
+function normalizeTrackLookupId(source?: string | null, id?: string | null, songmid?: string | null): string {
+  const src = String(source || '').trim().toLowerCase()
+  const raw = String(id || songmid || '').trim()
+  if (!raw) return ''
+  if (!src) return raw
+  return raw.startsWith(`${src}_`) ? raw : `${src}_${raw}`
+}
+
+function primaryArtistKey(singer?: string | null): string {
+  if (typeof singer !== 'string' || !singer.trim()) return ''
+  const first = singer.split(/[、,，/&／|;；]+| feat\.? | ft\.? /i)[0]?.trim() || ''
+  if (!first) return ''
+  const rec = require('../integrations/recording')
+  const sig = rec.recordingSignature('x', first)
+  if (!sig) return ''
+  try {
+    const parsed = JSON.parse(sig)
+    return Array.isArray(parsed?.[1]) ? String(parsed[1][0] || '') : ''
+  } catch {
+    return ''
+  }
+}
+
+function normalizedTitleKey(name?: string | null): string {
+  if (typeof name !== 'string' || !name.trim()) return ''
+  const rec = require('../integrations/recording')
+  const sig = rec.recordingSignature(name, 'artist')
+  if (!sig) return ''
+  try {
+    const parsed = JSON.parse(sig)
+    return typeof parsed?.[0] === 'string' ? parsed[0] : ''
+  } catch {
+    return ''
+  }
+}
+
+export interface OpenlistTrackQuery {
+  id?: string
+  songmid?: string
+  source?: string
+  name?: string
+  singer?: string
+  albumName?: string
+  album?: string
+  interval?: string | number
+  subtitle?: string
+  quality?: string
+  exactQuality?: boolean
+  allowCrossSource?: boolean
+  strictMatch?: boolean
+  alternateTracks?: Array<{ id?: string; songmid?: string; source?: string }>
+  folders?: ReadonlyArray<'music' | 'cache'>
+}
+
+export interface OpenlistTrackHit {
+  row: BackupFileRow
+  folder: 'music' | 'cache'
+  quality: string
+  songId: string
+  source: string
+  matchedBy: 'exact' | 'alternate' | 'recording'
+}
+
+interface CloudIndexedEntry {
+  row: BackupFileRow
+  owner: string
+  folder: 'music' | 'cache'
+  source: string
+  normalizedId: string
+  quality: string
+  signature: string | null
+  seconds: number
+  titleKey: string
+  primaryArtist: string
+  meta: { name: string; singer: string; albumName: string; subtitle: string }
+}
+
+interface CloudTrackIndex {
+  key: string
+  bySongKey: Map<string, CloudIndexedEntry[]>
+  byRecording: Map<string, CloudIndexedEntry[]>
+}
+
+let cloudTrackIndexCache: CloudTrackIndex | null = null
+
+function getCloudTrackIndex(): CloudTrackIndex {
+  const db = getBackupDb()
+  const stamp = db.prepare(
+    'SELECT COUNT(*) AS c, COALESCE(MAX(updated_at), 0) AS m, COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END), 0) AS a, COALESCE(SUM(COALESCE(cloud_missing_count, 0)), 0) AS cm FROM openlist_backup_files',
+  ).get() as { c: number; m: number; a: number; cm: number }
+  const dbKey = `${getBackupDbRevision()}|${global.lx?.dataPath || ''}|${stamp.c}|${stamp.m}|${stamp.a}|${stamp.cm}`
+  if (cloudTrackIndexCache?.key === dbKey) return cloudTrackIndexCache
+
+  const rec = require('../integrations/recording')
+  const bySongKey = new Map<string, CloudIndexedEntry[]>()
+  const byRecording = new Map<string, CloudIndexedEntry[]>()
+  const rows = listAllBackups()
+  const dataMusicRoot = global.lx?.dataPath ? path.resolve(global.lx.dataPath, 'music') : ''
+  for (const row of rows) {
+    if (row.deleted_at || !['verified', 'completed'].includes(row.status)) continue
+    if ((row.cloud_missing_count || 0) > 0) continue
+    if (!row.remote_path || !isAudio(row.local_path || row.remote_path)) continue
+
+    let owner = ''
+    let folder: 'music' | 'cache' | null = null
+    if (row.folder_type === 'cache' || row.folder_type === 'music') {
+      owner = normalizeUser(row.user)
+      folder = row.folder_type
+    } else if (row.folder_type === 'data') {
+      const rel = row.name || (row.remote_path.includes('/_data/') ? row.remote_path.split('/_data/')[1] : '')
+      if (backupType(rel) !== 'music') continue
+      let resolvedOwner = displayBackupUser(row)
+      if (!resolvedOwner || resolvedOwner === '_system') {
+        const relMatch = /^music\/([^/]+)\//i.exec(String(rel).replace(/\\/g, '/'))
+        if (relMatch) resolvedOwner = relMatch[1]
+        else if (dataMusicRoot && row.local_path && isSubPath(row.local_path, dataMusicRoot)) {
+          const seg = path.relative(dataMusicRoot, row.local_path).replace(/\\/g, '/').split('/')[0]
+          if (seg && seg !== '..') resolvedOwner = seg
+        }
+      }
+      if (!resolvedOwner || resolvedOwner === '_system') continue
+      owner = normalizeUser(resolvedOwner)
+      folder = 'music'
+    } else {
+      continue
+    }
+
+    let parsedMeta: any = null
+    if (row.cache_metadata) {
+      try { parsedMeta = JSON.parse(row.cache_metadata) } catch { parsedMeta = null }
+    }
+    let parsedName = ''
+    let parsedSinger = ''
+    let parsedAlbum = ''
+    let parsedSource = ''
+    let parsedSongId = ''
+    let parsedQuality = ''
+    if (!parsedMeta || !parsedMeta.name || !parsedMeta.singer) {
+      const base = path.basename(row.local_path || row.remote_path)
+      try {
+        const parsed = parseCloudFilename(base, getUserNamingPattern(owner), getUserCustomNamingTemplate(owner))
+        parsedName = parsed.name || ''
+        parsedSinger = parsed.singer || ''
+        parsedAlbum = parsed.album || ''
+        parsedSource = parsed.source || ''
+        parsedSongId = parsed.songId || ''
+        parsedQuality = parsed.quality || ''
+      } catch { /* ignore filename parser errors */ }
+    }
+
+    const source = String(row.source || parsedMeta?.source || parsedSource || '').trim().toLowerCase()
+    const rawId = row.songmid || parsedMeta?.id || parsedMeta?.songmid || parsedSongId || ''
+    const normalizedId = normalizeTrackLookupId(source, rawId)
+    const quality = String(row.quality || parsedMeta?.quality || parsedQuality || 'unknown').trim()
+    const name = String(parsedMeta?.name || parsedName || '').trim()
+    const singer = String(parsedMeta?.singer || parsedSinger || '').trim()
+    const albumName = String(parsedMeta?.albumName || parsedMeta?.album || parsedAlbum || '').trim()
+    const subtitle = String(parsedMeta?.subtitle || parsedMeta?.meta?.subtitle || '').trim()
+    const seconds = rec.durationSeconds(parsedMeta?.interval)
+    const signature = (name && singer) ? rec.recordingSignature(name, singer) : null
+
+    const entry: CloudIndexedEntry = {
+      row,
+      owner,
+      folder,
+      source,
+      normalizedId,
+      quality,
+      signature,
+      seconds,
+      titleKey: normalizedTitleKey(name),
+      primaryArtist: primaryArtistKey(singer),
+      meta: { name, singer, albumName, subtitle },
+    }
+
+    if (source && normalizedId) {
+      const songKey = `${owner}\0${source}\0${normalizedId}`
+      let list = bySongKey.get(songKey)
+      if (!list) bySongKey.set(songKey, list = [])
+      list.push(entry)
+    }
+    if (signature) {
+      const recKey = `${owner}\0${signature}`
+      let list = byRecording.get(recKey)
+      if (!list) byRecording.set(recKey, list = [])
+      list.push(entry)
+    }
+  }
+
+  cloudTrackIndexCache = { key: dbKey, bySongKey, byRecording }
+  return cloudTrackIndexCache
+}
+
+function pickBestCloudEntry(
+  entries: CloudIndexedEntry[],
+  query: OpenlistTrackQuery,
+): CloudIndexedEntry | null {
+  const allowedFolders = query.folders ? new Set(query.folders) : null
+  const wantedQuality = query.quality && query.quality !== 'unknown' ? query.quality : undefined
+  const wantedRank = wantedQuality ? cloudQualityRank(wantedQuality) : 0
+  const exact = query.exactQuality === true
+
+  const eligible = entries.filter(e => {
+    if (allowedFolders && !allowedFolders.has(e.folder)) return false
+    if (wantedQuality) {
+      if (exact) {
+        if (!isEquivalentQuality(e.quality, wantedQuality)) return false
+      } else {
+        const rank = cloudQualityRank(e.quality)
+        if (rank <= 0) return false
+        if (rank !== wantedRank && isSpatialQuality(e.quality) && !isSpatialQuality(wantedQuality)) return false
+      }
+    }
+    return true
+  })
+  if (!eligible.length) return null
+
+  eligible.sort((a, b) => {
+    if (!exact) {
+      const qa = cloudQualityRank(a.quality)
+      const qb = cloudQualityRank(b.quality)
+      if (qa !== qb) return qb - qa
+    }
+    const va = a.row.status === 'verified' ? 1 : 0
+    const vb = b.row.status === 'verified' ? 1 : 0
+    if (va !== vb) return vb - va
+    const fa = a.folder === 'music' ? 1 : 0
+    const fb = b.folder === 'music' ? 1 : 0
+    if (fa !== fb) return fb - fa
+    return (b.row.updated_at || 0) - (a.row.updated_at || 0)
+  })
+  return eligible[0]
+}
+
+export function findOpenlistTrackRecord(
+  user: string,
+  query: OpenlistTrackQuery,
+): OpenlistTrackHit | null {
+  const cfg = getConfig()
+  if (!cfg.enable) return null
+  const dbUser = normalizeUser(user)
+  const index = getCloudTrackIndex()
+  const cl = getClient()
+  const rootPrefix = cl ? cl.resolveRemotePath('') : null
+  const allowedScope = (e: CloudIndexedEntry) => {
+    if (rootPrefix && !e.row.remote_path.startsWith(rootPrefix)) return false
+    if (e.folder === 'music') {
+      return hasExplicitUserMusicBackup(dbUser, cfg)
+        || (global.lx?.config as any)?.['backup.openlist.types'] !== undefined
+        || folderEnabled(dbUser, 'music', cfg)
+    }
+    return folderEnabled(dbUser, 'cache', cfg)
+  }
+
+  // 1. Primary exact (source, normalizedId) match
+  const primarySource = String(query.source || '').trim().toLowerCase()
+  const primaryId = normalizeTrackLookupId(primarySource, query.id, query.songmid)
+  if (primarySource && primaryId) {
+    const bucket = (index.bySongKey.get(`${dbUser}\0${primarySource}\0${primaryId}`) || []).filter(allowedScope)
+    const best = pickBestCloudEntry(bucket, query)
+    if (best) {
+      return { row: best.row, folder: best.folder, quality: best.quality, songId: best.normalizedId, source: best.source, matchedBy: 'exact' }
+    }
+  }
+
+  // 2. Explicit alternate tracks (e.g. playlist altSongIds) match
+  if (Array.isArray(query.alternateTracks) && query.alternateTracks.length) {
+    const altMatches: CloudIndexedEntry[] = []
+    for (const alt of query.alternateTracks) {
+      const altSource = String(alt.source || '').trim().toLowerCase()
+      const altId = normalizeTrackLookupId(altSource, alt.id, alt.songmid)
+      if (!altSource || !altId) continue
+      const bucket = index.bySongKey.get(`${dbUser}\0${altSource}\0${altId}`)
+      if (bucket) altMatches.push(...bucket.filter(allowedScope))
+    }
+    const best = pickBestCloudEntry(altMatches, query)
+    if (best) {
+      return { row: best.row, folder: best.folder, quality: best.quality, songId: best.normalizedId, source: best.source, matchedBy: 'alternate' }
+    }
+  }
+
+  // 3. Cross-source recording signature + duration + version consistency match
+  if (query.allowCrossSource !== false && query.name && query.singer) {
+    const rec = require('../integrations/recording')
+    const sig = rec.recordingSignature(query.name, query.singer)
+    if (sig) {
+      const qSec = rec.durationSeconds(query.interval)
+      const qTitleKey = normalizedTitleKey(query.name)
+      const qPrimaryArtist = primaryArtistKey(query.singer)
+      const qVersionObj = {
+        name: query.name,
+        subtitle: query.subtitle || '',
+        albumName: query.albumName || query.album || '',
+      }
+      const candidates = (index.byRecording.get(`${dbUser}\0${sig}`) || []).filter(e => {
+        if (!allowedScope(e)) return false
+        if (!rec.sameVersion(qVersionObj, e.meta)) return false
+        if (qSec > 0 && e.seconds > 0) {
+          return rec.matchingDuration(qSec, e.seconds, query.strictMatch === true)
+        }
+        return !!qTitleKey && qTitleKey === e.titleKey && !!qPrimaryArtist && qPrimaryArtist === e.primaryArtist
+      })
+      const best = pickBestCloudEntry(candidates, query)
+      if (best) {
+        return { row: best.row, folder: best.folder, quality: best.quality, songId: best.normalizedId, source: best.source, matchedBy: 'recording' }
+      }
+    }
+  }
+
+  return null
+}
+
 /** 在 OpenList 备份中按「确定性缓存文件名 base（或含子目录的相对路径）」匹配 verified/completed 记录 */
 function findOpenlistBackupRow(
   user: string,
@@ -1003,35 +1374,37 @@ export async function resolveOpenlistCacheEntry(
   user: string,
   folderType: 'cache' | 'music',
   baseName: string,
-  song?: { id: string; source: string; quality: string },
+  song?: {
+    id?: string
+    songmid?: string
+    source?: string
+    quality?: string
+    name?: string
+    singer?: string
+    interval?: string | number
+    albumName?: string
+    album?: string
+    subtitle?: string
+    allowCrossSource?: boolean
+    strictMatch?: boolean
+    alternateTracks?: Array<{ id?: string; songmid?: string; source?: string }>
+  },
   signal?: AbortSignal,
 ): Promise<{ url: string; filename: string; quality: string } | null> {
   const dbUser = normalizeUser(user)
   const cfg = getConfig()
   if (signal?.aborted) return null
   if (!cfg.enable) return null
-  const allowUnifiedMusic = folderType === 'music' && (global.lx?.config as any)?.['backup.openlist.types'] !== undefined
+  const allowUnifiedMusic = folderType === 'music'
+    && ((global.lx?.config as any)?.['backup.openlist.types'] !== undefined || hasExplicitUserMusicBackup(dbUser, cfg))
   if (!allowUnifiedMusic && !folderEnabled(dbUser, folderType, cfg)) return null
   if (!isOpenlistCacheFirstEnabled()) return null
-  const songCandidates = song ? (() => {
-    const rows: any[] = [...listBackupsByUserFolder(dbUser, folderType)]
-    if (folderType === 'music') {
-      const dataMusicDir = path.resolve(global.lx.dataPath, 'music', dbUser)
-      for (const r of listBackupsByUserFolder('_system', 'data')) {
-        if ((r.local_path && isSubPath(r.local_path, dataMusicDir)) || displayBackupUser(r) === dbUser) {
-          rows.push(r)
-        }
-      }
-    }
-    return rows
-  })() : []
-  const row = song ? songCandidates.find(r =>
-    ['verified', 'completed'].includes(r.status)
-    && !(r.cloud_missing_count > 0)
-    && r.songmid === song.id
-    && r.source === song.source
-    && isEquivalentQuality(r.quality, song.quality),
-  ) || findOpenlistBackupRow(dbUser, folderType, baseName, song.quality) : findOpenlistBackupRow(dbUser, folderType, baseName)
+  const indexedHit = song ? findOpenlistTrackRecord(dbUser, {
+    ...song,
+    folders: [folderType],
+    exactQuality: Boolean(song.quality && song.quality !== 'unknown'),
+  }) : null
+  const row = indexedHit?.row || findOpenlistBackupRow(dbUser, folderType, baseName, song?.quality)
   if (!row) return null
   try {
     const cl = getClient()
@@ -1063,6 +1436,51 @@ export async function resolveOpenlistCacheEntry(
   } catch {
     return null
   }
+}
+
+export async function resolveWebOpenlistPlaybackCache(
+  username: string,
+  song: {
+    id: string
+    songmid?: string
+    source: string
+    name: string
+    singer: string
+    interval?: string | number
+    albumName?: string
+  },
+  quality: string,
+  signal?: AbortSignal,
+): Promise<{ exists: true; url: string; filename: string; quality: string; folder: 'music' | 'cache'; origin: 'openlist' } | { exists: false }> {
+  const playbackSignal = signal ?? AbortSignal.timeout(4000)
+  const seconds = parseDurationSeconds(song.interval as any)
+  for (const folder of ['music', 'cache'] as const) {
+    const openlistBase = getFileName(song, quality, folder === 'music', username)
+    const openlistSubPath = (folder === 'music' && typeof getSubPath === 'function')
+      ? getSubPath(song, quality, true, username)
+      : ''
+    const openlistTarget = openlistSubPath ? `${openlistSubPath}/${openlistBase}` : openlistBase
+    const hit = await resolveOpenlistCacheEntry(
+      username,
+      folder,
+      openlistTarget,
+      {
+        id: song.id,
+        songmid: song.songmid,
+        source: song.source,
+        quality,
+        name: song.name,
+        singer: song.singer,
+        interval: song.interval,
+        albumName: song.albumName,
+      },
+      playbackSignal,
+    )
+    if (hit && await require('../music/audioPolicy').usableCloudTrack(hit.url, seconds, quality, song)) {
+      return { exists: true, url: hit.url, filename: hit.filename, quality: hit.quality, folder, origin: 'openlist' }
+    }
+  }
+  return { exists: false }
 }
 
 export async function resolveOpenlistCacheDirectUrl(user: string, folder: 'cache' | 'music', baseName: string): Promise<string | null> {
@@ -1294,7 +1712,7 @@ export function onFileCached(
 ): void {
   const cfg = getConfig()
   if (!cfg.enable) return
-  if (folderType === 'music' && !userFolderSyncEnabled('music')) return
+  if (folderType === 'music' && !userFolderSyncEnabled('music', user, cfg)) return
   if (!folderEnabled(user, folderType, cfg)) return
   // 来自 OpenList 回写的文件（独立字段 origin='openlist'）禁止再次回推，杜绝回写环路
   if (meta.origin === 'openlist') return
@@ -1302,7 +1720,7 @@ export function onFileCached(
   if (!entry) return
   const dir = resolveUserDir(entry, folderType, cfg)
   if (!dir || !isSubPath(localPath, dir)) return
-  if (folderType === 'music' && musicDirCoveredByDataBackup(dir)) return
+  if (folderType === 'music' && musicDirCoveredByDataBackup(dir, user, cfg)) return
 
   const mode = effectiveMode(entry, cfg)
   if (mode === 'download') return
@@ -1339,7 +1757,7 @@ export function onFileCached(
     mode,
     status: 'pending',
     direction: 'upload',
-    cacheMetadata: item ? JSON.stringify(item) : existing?.cache_metadata,
+    cacheMetadata: item ? sanitizeCacheMetadata(item) : existing?.cache_metadata,
   })
   void enqueueUpload(row, cl, mode)
   if (cfg.includeNonAudio) {
@@ -1402,11 +1820,11 @@ export async function triggerBackfillUploadDelete(user: string): Promise<void> {
 
   const folders: Array<'cache' | 'music'> = ['cache', 'music']
   for (const folderType of folders) {
-    if (!userFolderSyncEnabled(folderType)) continue
+    if (!userFolderSyncEnabled(folderType, user, cfg)) continue
     if (!folderEnabled(user, folderType, cfg)) continue
     const dir = resolveUserDir(entry, folderType, cfg)
     if (!dir || !fs.existsSync(dir)) continue
-    if (folderType === 'music' && musicDirCoveredByDataBackup(dir)) continue
+    if (folderType === 'music' && musicDirCoveredByDataBackup(dir, user, cfg)) continue
     const locals = walkLocal(dir, folderType)
     for (const localPath of locals) {
       const existing = getBackupByLocalPath(user, folderType, localPath)
@@ -1427,7 +1845,7 @@ export async function triggerBackfillUploadDelete(user: string): Promise<void> {
         mode: 'upload-delete',
         status: 'pending',
         direction: 'upload',
-        cacheMetadata: item ? JSON.stringify(item) : existing?.cache_metadata,
+        cacheMetadata: item ? sanitizeCacheMetadata(item) : existing?.cache_metadata,
       })
       void enqueueUpload(row, cl, 'upload-delete')
       if (cfg.includeNonAudio) queueAttachmentsForFile(user, folderType, localPath, row, dir, cl, cfg)
@@ -1804,7 +2222,7 @@ async function uploadDirection(entry: UserBackupCfg, cl: OpenListClient, cfg: Ba
         user: entry.user, folderType, localPath: lp, remotePath, mode, direction: 'upload', status: 'pending',
         source: item?.source || existing?.source, quality: item?.quality || existing?.quality,
         songmid: item?.id || item?.songmid || existing?.songmid,
-        cacheMetadata: item ? JSON.stringify(item) : existing?.cache_metadata,
+        cacheMetadata: item ? sanitizeCacheMetadata(item) : existing?.cache_metadata,
       })
       enqueueUpload(row, cl, mode)
       summary.uploaded++
@@ -2281,6 +2699,7 @@ export async function reconcileLocalMoves(
           ).run(att.newLocalPath, att.newRemotePath, ts, att.id)
         }
         db.exec('COMMIT')
+        bumpBackupDbRevision()
       } catch (dbErr) {
         db.exec('ROLLBACK')
         throw dbErr
@@ -2387,6 +2806,7 @@ export function relocateOpenlistBackupRoot(
       }
     }
     db.exec('COMMIT')
+    if (updatedFiles > 0) bumpBackupDbRevision()
   } catch (err) {
     db.exec('ROLLBACK')
     throw err
@@ -2408,22 +2828,61 @@ async function backupSelectedData(cl: OpenListClient, summary: SyncSummary): Pro
     }
   }
   for (const [relative, local] of scanBackupFiles(context, types)) {
+    const fileType = backupType(relative)
+    const owner = fileType === 'music' ? resolveUsernameFromPath(relative) : null
+    if (fileType === 'music' && owner && hasExplicitUserMusicBackup(owner, getConfig())) continue
     const existing = getBackupByLocalPath('_system', 'data', local)
     if ((existing?.deleted_at || existing?.status === 'deleted') && !localChanged(existing)) continue
     const remotePath = cl.resolveRemotePath('_data/' + relative)
     if (existing && enqueuedIds.has(`f:${existing.id}`)) continue
-    if (existing?.status === 'completed' && existing.remote_path === remotePath && !localChanged(existing) && await remoteMatchesBackup(cl, existing, remotePath)) continue
+    let musicItem: any = null
+    if (fileType === 'music' && owner && isAudio(local)) {
+      const ownerMusicDir = path.resolve(context.dataPath, 'music', owner)
+      const relInMusic = isSubPath(local, ownerMusicDir) ? path.relative(ownerMusicDir, local).replace(/\\/g, '/') : ''
+      musicItem = (relInMusic ? getIndexItemByFilename(relInMusic, owner) : null) || getIndexItemByFilename(path.basename(local), owner)
+    }
+    const syncMissingMeta = (row: BackupFileRow) => {
+      if (!musicItem) return
+      if (!row.source || !row.songmid || !row.quality || !row.cache_metadata) {
+        updateBackupTrackMetadata(row.id, {
+          source: row.source || musicItem.source || null,
+          songmid: row.songmid || musicItem.id || musicItem.songmid || null,
+          quality: row.quality || musicItem.quality || null,
+          cacheMetadata: row.cache_metadata || sanitizeCacheMetadata(musicItem),
+        })
+      }
+    }
+    if (existing?.status === 'completed' && existing.remote_path === remotePath && !localChanged(existing) && await remoteMatchesBackup(cl, existing, remotePath)) {
+      syncMissingMeta(existing)
+      continue
+    }
     if (existing?.status === 'failed' && existing.retry_count >= MAX_AUTO_RETRIES && existing.remote_path === remotePath) continue
     if (existing?.status === 'verified' && existing.remote_path === remotePath && !localChanged(existing)) {
       try {
         const remote = await cl.getFileInfo(remotePath)
         const modified = parseMod(remote.modified)
-        if (remote.size === existing.size && (modified == null || existing.remote_mtime == null || modified === existing.remote_mtime) && await remoteMatchesBackup(cl, existing, remotePath)) continue
+        if (remote.size === existing.size && (modified == null || existing.remote_mtime == null || modified === existing.remote_mtime) && await remoteMatchesBackup(cl, existing, remotePath)) {
+          syncMissingMeta(existing)
+          continue
+        }
       } catch (e: any) {
         if (!(e instanceof OpenListNotFoundError)) { summary.errors.push(relative + ': ' + (e?.message || e)); continue }
       }
     }
-    const row = upsertBackupFile({ user: '_system', folderType: 'data', localPath: local, remotePath, name: relative, mode: 'upload', direction: 'upload', status: 'pending' })
+    const row = upsertBackupFile({
+      user: '_system',
+      folderType: 'data',
+      localPath: local,
+      remotePath,
+      name: relative,
+      mode: 'upload',
+      direction: 'upload',
+      status: 'pending',
+      source: musicItem?.source || existing?.source || null,
+      songmid: musicItem?.id || musicItem?.songmid || existing?.songmid || null,
+      quality: musicItem?.quality || existing?.quality || null,
+      cacheMetadata: musicItem ? sanitizeCacheMetadata(musicItem) : existing?.cache_metadata,
+    })
     enqueueUpload(row, cl, 'upload')
     summary.uploaded++
   }
@@ -2562,12 +3021,12 @@ async function runSyncImpl(opts: { user?: string; folder?: 'cache' | 'music' | '
     if (!entry.enabled) continue
     if (opts.user && entry.user !== opts.user) continue
     const mode = effectiveMode(entry, cfg)
-    const folders: Array<'cache' | 'music'> = opts.folder && opts.folder !== 'list' ? [opts.folder] : (userFolderSyncEnabled('music') ? ['cache', 'music'] : ['cache'])
+    const folders: Array<'cache' | 'music'> = opts.folder && opts.folder !== 'list' ? [opts.folder] : (userFolderSyncEnabled('music', entry.user, cfg) ? ['cache', 'music'] : ['cache'])
     for (const ft of folders) {
-      if (!userFolderSyncEnabled(ft)) continue
+      if (!userFolderSyncEnabled(ft, entry.user, cfg)) continue
       const dir = resolveUserDir(entry, ft, cfg)
       if (!dir) continue
-      if (ft === 'music' && musicDirCoveredByDataBackup(dir)) continue
+      if (ft === 'music' && musicDirCoveredByDataBackup(dir, entry.user, cfg)) continue
       try {
         if (mode === 'sync' || mode === 'upload' || mode === 'upload-delete') {
           await reconcileLocalMoves(cl, entry.user, ft, dir)
@@ -2772,6 +3231,7 @@ export async function deleteOpenlistBackups(ids: number[], skipMainRemote = fals
       db.prepare(
         'UPDATE openlist_backup_files SET deleted_at = ?, status = ?, error = NULL WHERE id = ?',
       ).run(ts, 'deleted', id)
+      bumpBackupDbRevision()
       // 主文件本地：仅 cache 类型物理删除本地临时副本（music 为用户实际文件，仅软删记录）
       if (row.folder_type === 'cache' && row.local_path && fs.existsSync(row.local_path) && countLocalPathRefs(row.local_path, id, -1) === 0) {
         try { fs.unlinkSync(row.local_path); softDeleteLocalFile(row.user, row.local_path) } catch { /* ignore */ }

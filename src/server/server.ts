@@ -11,7 +11,7 @@ import { selectWebCache } from './music/playbackCacheSelection'
 import { attachReadThroughCapture, canCaptureReadThrough } from './music/readThroughCapture'
 import { publishReadThrough } from './music/publishReadThrough'
 import { buildLyrics } from '../utils/lrcTool'
-import { resolveOpenlistCacheEntry } from './openlist/openlistBackup'
+import { resolveOpenlistCacheEntry, resolveWebOpenlistPlaybackCache } from './openlist/openlistBackup'
 import http, { type IncomingMessage } from 'node:http'
 import { resolveCollectionUser } from './auth/collectionAccess'
 import fs from 'node:fs'
@@ -5097,21 +5097,13 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
         if (!result.exists && includeOpenlist) {
           const id = fileCache.normalizeSongId({ source, songmid, id: songId })
           const albumName = urlObj.searchParams.get('albumName') || urlObj.searchParams.get('album') || undefined
-          const song = { source, songmid, id, name, singer, ...(albumName ? { albumName } : {}) }
           const q = capQuality(quality || '128k')
-          const playbackSignal = AbortSignal.timeout(4000)
-          for (const folder of ['music', 'cache'] as const) {
-            const openlistBase = fileCache.getFileName(song, q, folder === 'music', username)
-            const openlistSubPath = (folder === 'music' && typeof fileCache.getSubPath === 'function')
-              ? fileCache.getSubPath(song, q, true, username)
-              : ''
-            const openlistTarget = openlistSubPath ? `${openlistSubPath}/${openlistBase}` : openlistBase
-            const hit = await resolveOpenlistCacheEntry(username, folder, openlistTarget, { id, source, quality: q }, playbackSignal)
-            if (hit && await require('./music/audioPolicy').usableCloudTrack(hit.url, fileCache.parseDurationSeconds(interval), q, song)) {
-              result = { exists: true, url: hit.url, filename: hit.filename, quality: hit.quality, folder, origin: 'openlist' }
-              break
-            }
-          }
+          result = await resolveWebOpenlistPlaybackCache(
+            username,
+            { source, songmid: songmid || undefined, id, name, singer, interval, ...(albumName ? { albumName } : {}) },
+            q,
+            AbortSignal.timeout(4000),
+          )
         }
         if (result && result.exists && result.url && result.origin !== 'openlist' && username !== '_open' && username !== 'default') {
           const token = req.headers['x-user-token']

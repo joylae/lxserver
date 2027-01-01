@@ -6459,7 +6459,24 @@ class SubsonicHandler {
                     ? getSubPath(musicInfo, q, true, username)
                     : ''
                   const openlistTarget = openlistSubPath ? `${openlistSubPath}/${openlistBase}` : openlistBase
-                  openlistHit = await resolveOpenlistCacheEntry(username, folder, openlistTarget, { id: musicInfo.id || id, source, quality: q }, playbackSignal)
+                  openlistHit = await resolveOpenlistCacheEntry(
+                    username,
+                    folder,
+                    openlistTarget,
+                    {
+                      id: musicInfo.id || id,
+                      songmid,
+                      source,
+                      quality: q,
+                      name: musicInfo.name,
+                      singer: musicInfo.singer,
+                      interval: musicInfo.interval,
+                      albumName: musicInfo.albumName || musicInfo.meta?.albumName,
+                      subtitle: musicInfo.subtitle || musicInfo.meta?.subtitle,
+                      allowCrossSource: global.lx.config['subsonic.source.crossPlatform'] !== false,
+                    },
+                    playbackSignal,
+                  )
                         if (openlistHit && !await require('../music/audioPolicy').usableCloudTrack(openlistHit.url,
                             recording.durationSeconds(musicInfo.interval), q, musicInfo)) openlistHit = null
                   if (openlistHit) break
@@ -6556,7 +6573,15 @@ class SubsonicHandler {
                   return
                 }
                     }
-                    if (openlistHit.quality === preferred) {
+                    const cloudFidelityRank = (q: string) => {
+                        const norm = (q === 'hires' || q === 'flac24bit') ? 'flac' : q
+                        const idx = DOWNLOAD_QUALITY_PRIORITY.indexOf(norm)
+                        return idx >= 0 ? idx : DOWNLOAD_QUALITY_PRIORITY.length
+                    }
+                    const cloudMeetsOrExceedsPreferred = openlistHit.quality === preferred
+                        || (Boolean(global.lx.config['subsonic.transcode.enabled'])
+                            && cloudFidelityRank(openlistHit.quality) <= cloudFidelityRank(preferred))
+                    if (cloudMeetsOrExceedsPreferred) {
                         await serveCloud()
                         if (res.headersSent || res.destroyed || res.writableEnded) return
                     } else {

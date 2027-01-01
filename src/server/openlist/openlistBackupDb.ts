@@ -82,6 +82,15 @@ export interface UpsertAttachmentInput {
 }
 
 let dbInstance: DatabaseSync | null = null
+let backupDbRevision = 0
+
+export function getBackupDbRevision(): number {
+  return backupDbRevision
+}
+
+export function bumpBackupDbRevision(): void {
+  backupDbRevision++
+}
 
 function getDataPath(): string {
   const lp = (globalThis as any).lx?.dataPath
@@ -196,6 +205,7 @@ export function closeBackupDb(): void {
     dbInstance.close()
     dbInstance = null
   }
+  bumpBackupDbRevision()
 }
 
 const ACTIVE_UPLOAD_STATUSES: BackupStatus[] = ['pending', 'uploading', 'failed']
@@ -248,6 +258,7 @@ export function upsertBackupFile(input: UpsertBackupInput): BackupFileRow {
     direction = COALESCE(?, direction) WHERE id = ?`).run(input.cacheMetadata ?? null, input.direction ?? null, row.id)
   // 若本地文件已存在则登记到本地文件表（下载/缓存落盘后由各路径登记，此处兜底；文件尚不存在时 upsertLocalFile 自动跳过）
   try { upsertLocalFile({ user: input.user, source: input.source, folderType: input.folderType, localPath: input.localPath }) } catch { /* ignore */ }
+  bumpBackupDbRevision()
   return getBackupById(row.id)!
 }
 
@@ -270,6 +281,32 @@ export function setBackupStatus(
   if (opts.localHash !== undefined) { sets.push('local_hash = ?'); params.push(opts.localHash) }
   params.push(id)
   db.prepare(`UPDATE openlist_backup_files SET ${sets.join(', ')} WHERE id = ?`).run(...params)
+  bumpBackupDbRevision()
+}
+
+export function updateBackupTrackMetadata(
+  id: number,
+  meta: { source?: string | null; songmid?: string | null; quality?: string | null; cacheMetadata?: string | null },
+): void {
+  const db = getBackupDb()
+  const sets: string[] = ['updated_at = ?']
+  const params: any[] = [Date.now()]
+  if (meta.source !== undefined) { sets.push('source = ?'); params.push(meta.source) }
+  if (meta.songmid !== undefined) { sets.push('songmid = ?'); params.push(meta.songmid) }
+  if (meta.quality !== undefined) { sets.push('quality = ?'); params.push(meta.quality) }
+  if (meta.cacheMetadata !== undefined) { sets.push('cache_metadata = ?'); params.push(meta.cacheMetadata) }
+  if (sets.length === 1) return
+  params.push(id)
+  db.prepare(`UPDATE openlist_backup_files SET ${sets.join(', ')} WHERE id = ?`).run(...params)
+  bumpBackupDbRevision()
+}
+
+export function softDeleteBackupRow(id: number): void {
+  const db = getBackupDb()
+  const now = Date.now()
+  db.prepare('UPDATE openlist_backup_files SET deleted_at = ?, status = ?, error = NULL, updated_at = ? WHERE id = ?')
+    .run(now, 'deleted', now, id)
+  bumpBackupDbRevision()
 }
 
 export function getBackupByLocalPath(user: string, folderType: string, localPath: string): BackupFileRow | null {
