@@ -60,7 +60,7 @@ export const collectCacheMediaAsync = async (directory: string) => {
 export class CacheUsageGuard {
   private targets = new Map<string, { active: number, until: number }>()
   constructor(private now = Date.now) {}
-  acquire(file: string) {
+  acquire(file: string, handoffMs = 30000) {
     const key = path.resolve(file).slice(0, -path.extname(file).length)
     const state = this.targets.get(key) || { active: 0, until: 0 }
     state.active++
@@ -70,10 +70,14 @@ export class CacheUsageGuard {
       if (released) return
       released = true
       state.active--
-      state.until = this.now() + 30000
-      setTimeout(() => {
-        if (this.targets.get(key) === state && !state.active && state.until <= this.now()) this.targets.delete(key)
-      }, 31000).unref()
+      if (handoffMs > 0) {
+        state.until = Math.max(state.until, this.now() + handoffMs)
+        setTimeout(() => {
+          if (this.targets.get(key) === state && !state.active && state.until <= this.now()) this.targets.delete(key)
+        }, handoffMs + 1000).unref()
+      } else if (!state.active && state.until <= this.now()) {
+        this.targets.delete(key)
+      }
     }
   }
   protects(file: string) {

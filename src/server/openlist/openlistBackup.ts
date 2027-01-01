@@ -146,6 +146,7 @@ export async function getOpenlistRecoveryHistory() {
 }
 
 import { OpenListClient, OpenListNotFoundError } from './openlistClient'
+import * as fileCacheModule from '@/server/music/fileCache'
 import { registerOpenListCacheFile, unregisterOpenListCacheFile, getCacheDir, getIndexItemByFilename, findCachedFilesBySongId, getUserNamingPattern, getUserCustomNamingTemplate, getFileName, getSubPath, parseDurationSeconds } from '@/server/music/fileCache'
 import { parseCloudFilename } from './openlistFilenameParser'
 import { callUserApiGetMusicUrl } from '@/server/sources/userApi'
@@ -1884,11 +1885,61 @@ export function registerFileCacheSyncHook(): void {
 
 // ---------- 验证轮询（确认网盘已落库，并按模式决定删本地/补缓存）----------
 
+export interface CacheUploadBackpressureState {
+  enabled: boolean
+  cacheBackupEnabled: boolean
+  pendingUploadBytes: number
+  pendingCount: number
+  connectionState: string
+}
+
+export function getCacheUploadBackpressureState(user: string): CacheUploadBackpressureState {
+  const cfg = getConfig()
+  const dbUser = normalizeUser(user)
+  const cacheBackupEnabled = cfg.enable && folderEnabled(dbUser, 'cache', cfg)
+  const connectionState = getOpenlistConnection().state
+  if (!cacheBackupEnabled) {
+    return {
+      enabled: cfg.enable,
+      cacheBackupEnabled: false,
+      pendingUploadBytes: 0,
+      pendingCount: 0,
+      connectionState,
+    }
+  }
+  ensureBackupTables()
+  const rows = listBackupsByUserFolder(dbUser, 'cache')
+  let pendingUploadBytes = 0
+  let pendingCount = 0
+  for (const row of rows) {
+    const isActive = row.status === 'pending'
+      || row.status === 'uploading'
+      || (row.status === 'failed' && (row.retry_count || 0) < MAX_AUTO_RETRIES)
+    if (!isActive || !row.local_path) continue
+    try {
+      const st = fs.statSync(row.local_path)
+      if (!st.isFile()) continue
+      pendingUploadBytes += st.size
+      pendingCount++
+    } catch {
+      /* ignore missing local file */
+    }
+  }
+  return {
+    enabled: cfg.enable,
+    cacheBackupEnabled: true,
+    pendingUploadBytes,
+    pendingCount,
+    connectionState,
+  }
+}
+
 export async function verifyPending(): Promise<void> {
   // isTaskRunning() 覆盖「存量文件批量改名」：改名期间不改动远端基线。
   if (verifyRunning || syncJob || manualTransfers || isCloudRestoreRunning() || isTaskRunning()) return
   const releaseBackup = beginCloudBackup()
   verifyRunning = true
+  const verifiedCacheUsers = new Set<string>()
   try {
     const cl = getClient()
     if (!cl) return
@@ -1950,6 +2001,9 @@ export async function verifyPending(): Promise<void> {
           }
           if (!rowEnabled(row) || getBackupById(row.id)?.deleted_at) continue
           setBackupStatus(row.id, 'verified', { size: info.size, remotePath: row.remote_path, remoteMtime: parseMod(info.modified), error: null, retryCount: 0 })
+          if (row.folder_type === 'cache' && row.user && row.user !== '_system') {
+            verifiedCacheUsers.add(row.user)
+          }
           if (mode === 'upload-delete' && !PROTECTED_LOCAL_TYPES.has(row.folder_type) && row.local_path && fs.existsSync(row.local_path)) {
             try {
               fs.unlinkSync(row.local_path)
@@ -2044,6 +2098,14 @@ export async function verifyPending(): Promise<void> {
   } finally {
     verifyRunning = false
     releaseBackup()
+    if (verifiedCacheUsers.size && (global.lx?.config as any)?.['user.enableCacheSizeLimit']) {
+      const cleanupFn = (fileCacheModule as any)?.checkAndCleanupCache
+      if (typeof cleanupFn === 'function') {
+        for (const u of verifiedCacheUsers) {
+          void Promise.resolve(cleanupFn(u)).catch(() => {})
+        }
+      }
+    }
   }
 }
 

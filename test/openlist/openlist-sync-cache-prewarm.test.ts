@@ -69,6 +69,7 @@ interface MockOpenListState {
   moves: Array<{ srcDir: string; dstDir: string; names: string[] }>
   renames: Array<{ path: string; name: string }>
   rawReads: string[]
+  setUploadGate: (gate: (() => Promise<void>) | null) => void
   close: () => Promise<void>
 }
 
@@ -78,6 +79,7 @@ async function startMockOpenList(): Promise<MockOpenListState> {
   const moves: Array<{ srcDir: string; dstDir: string; names: string[] }> = []
   const renames: Array<{ path: string; name: string }> = []
   const rawReads: string[] = []
+  let uploadGate: (() => Promise<void>) | null = null
   let baseUrl = ''
 
   const server = http.createServer(async (req, res) => {
@@ -129,6 +131,7 @@ async function startMockOpenList(): Promise<MockOpenListState> {
     if (url.pathname === '/api/auth/login') return json({ token: 'tok-test' })
     if (url.pathname === '/api/fs/mkdir') return json({})
     if (url.pathname === '/api/fs/put') {
+      if (uploadGate) await uploadGate()
       const rawHeader = String(req.headers['file-path'] || '')
       const targetPath = decodeURIComponent(rawHeader)
       remote.set(targetPath, { body, modified: new Date().toISOString() })
@@ -205,6 +208,7 @@ async function startMockOpenList(): Promise<MockOpenListState> {
     moves,
     renames,
     rawReads,
+    setUploadGate: (gate) => { uploadGate = gate },
     close: async () => {
       server.closeAllConnections()
       await new Promise<void>(resolve => server.close(() => resolve()))
@@ -825,4 +829,144 @@ test('02: 低音质云端命中在 skipExisting=false 时尝试升级并短路�
   await syncDownloadTask.triggerUserSync('joylae')
   await waitForSyncDone('joylae')
   assert.equal(resolveCount, 0)
+})
+
+function totalAudioBytesInDir(dir: string): number {
+  if (!fs.existsSync(dir)) return 0
+  let total = 0
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name)
+    if (entry.isDirectory()) total += totalAudioBytesInDir(full)
+    else if (entry.isFile() && /\.(flac|mp3|m4a|lrc)$/i.test(entry.name)) total += fs.statSync(full).size
+  }
+  return total
+}
+
+test('03: 大歌单慢速上传时施加背压暂停新下载、放行后自动淘汰旧缓存且总峰值受控，支持立即取消与 10 GiB 磁盘红线中止', async t => {
+  // Use a 2 MiB cache quota => maxPendingBytes = 512 KiB, maxLocalCacheBytes = 2.5 MiB.
+  // Each 8s noise FLAC is ~600-800 KiB, so 1 pending FLAC immediately exceeds 512 KiB backpressure!
+  const { mockOpenList } = await createSandbox(t, {
+    'backup.openlist.types': [],
+    'user.enableCacheSizeLimit': true,
+    'user.cacheSizeLimit': 2,
+  })
+
+  const cacheDir = fileCache.getCacheDir('joylae', false, 'data')
+  fs.mkdirSync(cacheDir, { recursive: true })
+
+  const trackDefs = [1, 2, 3, 4].map(n => {
+    const buf = makeAudioFixture({ ext: 'flac', durationSec: 8, title: `背压曲${n}`, artist: `背压歌手${n}`, album: `背压专辑${n}` })
+    return {
+      n,
+      buf,
+      song: { id: `tx_bp${n}`, songmid: `bp${n}`, source: 'tx', name: `背压曲${n}`, singer: `背压歌手${n}`, albumName: `背压专辑${n}`, interval: '00:08' },
+    }
+  })
+  assert.ok(trackDefs[0].buf.length > 512 * 1024, `expected fixture > 512 KiB, got ${trackDefs[0].buf.length}`)
+
+  const routes: Record<string, { body: Buffer; contentType: string }> = {}
+  for (const d of trackDefs) routes[`/bp${d.n}.flac`] = { body: d.buf, contentType: 'audio/flac' }
+  const audioSource = await startAudioSourceServer(t, routes)
+
+  // Block OpenList PUT uploads until we explicitly release the gate
+  let releaseUpload!: () => void
+  let gatePromise = new Promise<void>(resolve => { releaseUpload = resolve })
+  mockOpenList.setUploadGate(() => gatePromise)
+
+  let peakLocalBytes = 0
+  const resolvedOrder: string[] = []
+  syncDownloadTask.setSongResolver(async (songInfo) => {
+    const sid = fileCache.normalizeSongId(songInfo)
+    peakLocalBytes = Math.max(peakLocalBytes, totalAudioBytesInDir(cacheDir))
+    resolvedOrder.push(sid)
+    const idx = Number(sid.replace('tx_bp', ''))
+    return { url: `${audioSource.baseUrl}/bp${idx}.flac`, quality: 'flac', songInfo }
+  })
+
+  const userSpace = getUserSpace('joylae')
+  await userSpace.listManage.listDataManage.listDataOverwrite({
+    defaultList: [], loveList: [],
+    userList: [{ id: 'pl_bp', name: '背压歌单', source: 'tx', list: trackDefs.map(d => d.song) }],
+  })
+  syncDownloadTask.saveSyncDownloadData('joylae', {
+    enabled: true, preferredQuality: 'flac', storageLocation: 'cache',
+    downloadLyric: false, embedLyric: false, skipExisting: false,
+    playlists: { pl_bp: { enabled: true, lastSyncTime: null, failedSongs: [] } },
+    lastSyncTime: null, lastSyncResult: null,
+  })
+
+  // Start sync: track 1 downloads (~700 KiB > 512 KiB pending threshold) and gets stuck uploading at the gate.
+  // Sync MUST pause before downloading track 2!
+  const syncPromise = syncDownloadTask.triggerUserSync('joylae')
+  await new Promise(r => setTimeout(r, 1500))
+  assert.equal(resolvedOrder.length, 1, `expected backpressure pause after 1st track, got ${resolvedOrder.length}: ${resolvedOrder.join(',')}`)
+  assert.ok(
+    syncDownloadTask.getUserSyncProgress('joylae').log.some(l => /等待.*上传|背压|缓存释放/.test(l.msg)),
+    'expected backpressure waiting log entry',
+  )
+
+  // Release upload gate so remaining tracks stream through with verifyPending + cleanup converging disk usage
+  mockOpenList.setUploadGate(null)
+  releaseUpload()
+
+  await syncPromise
+  await waitForSyncDone('joylae', 25_000)
+  await waitForOpenListIdle()
+  await openlistBackup.verifyPending()
+  // Allow post-verifyPending async cleanup to settle
+  await new Promise(r => setTimeout(r, 300))
+
+  assert.equal(resolvedOrder.length, 4, 'all 4 tracks should eventually complete after backpressure clears')
+  // All 4 tracks exist safely in OpenList cloud
+  assert.equal(mockOpenList.remote.size, 4, 'all 4 tracks must be backed up in OpenList without losing unuploaded files')
+  // Peak local bytes stayed bounded by quota (2 MiB) + backpressure allowance (512 KiB) + at most 1 in-flight track
+  const maxAllowedPeak = 2.5 * 1024 * 1024 + trackDefs[0].buf.length
+  assert.ok(peakLocalBytes <= maxAllowedPeak, `peak local cache ${peakLocalBytes} exceeded ${maxAllowedPeak}`)
+  // Final local cache converged under 2 MiB quota
+  const finalLocalBytes = totalAudioBytesInDir(cacheDir)
+  assert.ok(finalLocalBytes <= 2 * 1024 * 1024, `expected final local cache <= 2 MiB after verifyPending cleanup, got ${finalLocalBytes}`)
+
+  // Part 2: Cancel responsiveness while blocked in backpressure wait
+  const track5Buf = makeAudioFixture({ ext: 'flac', durationSec: 8, title: '取消测试5', artist: '歌手5', album: '专辑5' })
+  const track6Buf = makeAudioFixture({ ext: 'flac', durationSec: 8, title: '取消测试6', artist: '歌手6', album: '专辑6' })
+  routes['/bp5.flac'] = { body: track5Buf, contentType: 'audio/flac' }
+  routes['/bp6.flac'] = { body: track6Buf, contentType: 'audio/flac' }
+  await userSpace.listManage.listDataManage.listDataOverwrite({
+    defaultList: [], loveList: [],
+    userList: [{
+      id: 'pl_bp', name: '背压歌单', source: 'tx',
+      list: [
+        ...trackDefs.map(d => d.song),
+        { id: 'tx_bp5', songmid: 'bp5', source: 'tx', name: '取消测试5', singer: '歌手5', albumName: '专辑5', interval: '00:08' },
+        { id: 'tx_bp6', songmid: 'bp6', source: 'tx', name: '取消测试6', singer: '歌手6', albumName: '专辑6', interval: '00:08' },
+      ],
+    }],
+  })
+  let releaseCancelGate!: () => void
+  gatePromise = new Promise<void>(resolve => { releaseCancelGate = resolve })
+  mockOpenList.setUploadGate(() => gatePromise)
+
+  resolvedOrder.length = 0
+  const cancelSyncPromise = syncDownloadTask.triggerUserSync('joylae')
+  await new Promise(r => setTimeout(r, 1200))
+  assert.equal(resolvedOrder.length, 1, 'should pause in backpressure before track 6')
+  const cancelStart = Date.now()
+  syncDownloadTask.cancelUserSync('joylae')
+  await cancelSyncPromise
+  await waitForSyncDone('joylae', 3000)
+  assert.ok(Date.now() - cancelStart < 2000, 'cancelUserSync must interrupt backpressure wait immediately')
+  mockOpenList.setUploadGate(null)
+  releaseCancelGate()
+  await waitForOpenListIdle()
+
+  // Part 3: Host disk < 10 GiB red line aborts remaining sync cleanly
+  t.mock.method(fs, 'statfsSync', () => ({
+    type: 0, bsize: 4096, blocks: 10000000, bfree: 1024 * 1024, bavail: 1024 * 1024, // 4 GiB < 10 GiB
+    files: 1000, ffree: 1000,
+  }) as any)
+  resolvedOrder.length = 0
+  await syncDownloadTask.triggerUserSync('joylae')
+  await waitForSyncDone('joylae', 5000)
+  assert.equal(resolvedOrder.length, 0, 'must not download new tracks when free disk < 10 GiB')
+  assert.match(syncDownloadTask.getSyncDownloadData('joylae').lastSyncResult || '', /磁盘空间不足|10 GiB/)
 })

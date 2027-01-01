@@ -458,6 +458,10 @@ const withTimeout = <T>(run: (signal: AbortSignal) => Promise<T>, timeoutMs: num
 // ─────────────────────────────────────────────
 const RESOLVE_TIMEOUT_MS = 90000
 const DOWNLOAD_TIMEOUT_MS = 120000 // 单曲下载超时 120s
+const MIN_DISK_FREE_BYTES = 10 * 1024 * 1024 * 1024 // 10 GiB 宿主机可用磁盘红线
+const BACKPRESSURE_DEFAULT_PENDING_BYTES = 512 * 1024 * 1024 // 512 MiB 待上传积压上限
+const BACKPRESSURE_POLL_MS = 500
+const BACKPRESSURE_STALL_TIMEOUT_MS = 10 * 60 * 1000
 
 /** 用于标识自定义目录模式的哨兵值（非 CACHE_ROOTS 枚举） */
 const CACHE_LOCATION_CUSTOM = 'custom'
@@ -1069,6 +1073,115 @@ const evaluateCacheSyncTrack = (
   return { needDownload: true, isUpgrade: true }
 }
 
+const getAvailableDiskBytes = (targetDir: string): number | null => {
+  try {
+    const stat = fs.statfsSync(targetDir)
+    const avail = Number(stat.bavail) * Number(stat.bsize)
+    return Number.isFinite(avail) && avail >= 0 ? avail : null
+  } catch {
+    return null
+  }
+}
+
+const getDirCacheAudioBytes = (dir: string): number => {
+  if (!dir || !fs.existsSync(dir)) return 0
+  let total = 0
+  const walk = (cur: string) => {
+    try {
+      for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+        const full = path.join(cur, entry.name)
+        if (entry.isDirectory()) walk(full)
+        else if (entry.isFile() && /\.(mp3|flac|m4a|ogg|wav|ape|aac|opus|wma|alac|aiff|aif|lrc)$/i.test(entry.name)) {
+          try { total += fs.statSync(full).size } catch { /* ignore */ }
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  walk(dir)
+  return total
+}
+
+const getCacheBackpressureLimits = (): { limitBytes?: number; maxPendingBytes: number; maxLocalCacheBytes?: number } => {
+  const cfg = (globalThis as any).lx?.config || {}
+  const limitMb = Number(cfg['user.cacheSizeLimit'])
+  const limitBytes = cfg['user.enableCacheSizeLimit'] && Number.isFinite(limitMb) && limitMb > 0
+    ? limitMb * 1024 * 1024
+    : undefined
+  const maxPendingBytes = limitBytes !== undefined
+    ? Math.min(limitBytes * 0.25, BACKPRESSURE_DEFAULT_PENDING_BYTES)
+    : BACKPRESSURE_DEFAULT_PENDING_BYTES
+  const maxLocalCacheBytes = limitBytes !== undefined ? limitBytes + maxPendingBytes : undefined
+  return { limitBytes, maxPendingBytes, maxLocalCacheBytes }
+}
+
+const ensureCacheBackpressureClear = async (
+  username: string,
+  progress: SyncProgress,
+  signal?: AbortSignal,
+): Promise<{ ok: true } | { ok: false; reason: string; aborted?: boolean }> => {
+  if (signal?.aborted) return { ok: false, reason: 'Aborted', aborted: true }
+  const openlistBackup = require('../openlist/openlistBackup') as typeof import('../openlist/openlistBackup')
+  const userCacheLoc = fileCache.getUserCacheLocation(username)
+  const cacheDir = fileCache.getCacheDir(username, false, userCacheLoc)
+  const diskTarget = (globalThis as any).lx?.dataPath || cacheDir
+
+  // 1. 宿主机磁盘可用空间安全红线（10 GiB）
+  let freeBytes = getAvailableDiskBytes(diskTarget)
+  if (freeBytes !== null && freeBytes < MIN_DISK_FREE_BYTES) {
+    await openlistBackup.verifyPending().catch(() => {})
+    await fileCache.checkAndCleanupCache(username)
+    freeBytes = getAvailableDiskBytes(diskTarget)
+    if (freeBytes !== null && freeBytes < MIN_DISK_FREE_BYTES) {
+      const freeGiB = (freeBytes / (1024 ** 3)).toFixed(2)
+      return { ok: false, reason: `本机可用磁盘空间不足（剩余 ${freeGiB} GiB，低于 10 GiB 安全红线），已中止剩余同步下载` }
+    }
+  }
+
+  // 2. OpenList 待上传缓存积压与本地缓存峰值背压
+  const { maxPendingBytes, maxLocalCacheBytes } = getCacheBackpressureLimits()
+  let state = openlistBackup.getCacheUploadBackpressureState(username)
+  if (!state.cacheBackupEnabled) return { ok: true }
+  let localBytes = getDirCacheAudioBytes(cacheDir)
+  const isOver = () =>
+    state.pendingUploadBytes > maxPendingBytes
+    || (maxLocalCacheBytes !== undefined && localBytes > maxLocalCacheBytes)
+
+  if (!isOver()) return { ok: true }
+
+  addLog(
+    progress,
+    `  等待 OpenList 上传队列消化与本地缓存释放（待上传 ${(state.pendingUploadBytes / 1024 / 1024).toFixed(1)} MiB / 本地缓存 ${(localBytes / 1024 / 1024).toFixed(1)} MiB）...`,
+  )
+
+  let lastPending = state.pendingUploadBytes
+  let lastLocal = localBytes
+  let lastProgressAt = Date.now()
+
+  while (isOver()) {
+    if (signal?.aborted) return { ok: false, reason: 'Aborted', aborted: true }
+    touchGlobalLock()
+    await openlistBackup.verifyPending().catch(() => {})
+    await fileCache.checkAndCleanupCache(username)
+
+    state = openlistBackup.getCacheUploadBackpressureState(username)
+    localBytes = getDirCacheAudioBytes(cacheDir)
+    if (!isOver()) return { ok: true }
+
+    if (['unavailable', 'auth_error', 'disabled'].includes(state.connectionState)) {
+      return { ok: false, reason: `OpenList 暂不可用（${state.connectionState}），待上传缓存无法消化，已安全中止剩余同步` }
+    }
+    if (state.pendingUploadBytes < lastPending || localBytes < lastLocal) {
+      lastPending = state.pendingUploadBytes
+      lastLocal = localBytes
+      lastProgressAt = Date.now()
+    } else if (Date.now() - lastProgressAt >= BACKPRESSURE_STALL_TIMEOUT_MS) {
+      return { ok: false, reason: 'OpenList 待上传缓存连续 10 分钟未消化，已安全中止剩余同步' }
+    }
+    await waitWithSignal(BACKPRESSURE_POLL_MS, signal)
+  }
+  return { ok: true }
+}
+
 export const downloadSongToSubPath = async (
   songInfo: any,
   quality: string,
@@ -1145,7 +1258,7 @@ export const downloadSongToSubPath = async (
       }
       const userCacheLoc = fileCache.getUserCacheLocation(username)
       touchGlobalLock()
-      await download({ subPathOverride: '', location: userCacheLoc, explicitDownload: true }, false)
+      await download({ subPathOverride: '', location: userCacheLoc, explicitDownload: true, skipUsageHandoff: true }, false)
       touchGlobalLock()
       if (signal?.aborted) return new Error('Aborted')
       const songKey = songId + '_' + finalQuality
@@ -1607,9 +1720,10 @@ const syncUserPlaylists = async (username: string, signal?: AbortSignal, targetP
   let totalAdded = 0
   let totalDeleted = 0
   let totalFailed = 0
+  let backpressureAbortReason = ''
 
     for (const plan of plans) {
-      if (currentSignal.aborted) break
+      if (currentSignal.aborted || backpressureAbortReason) break
       const { list, subPath, remoteSongs, remoteSongIds, toDownload, toDelete, localSongsMap, tierHits } = plan
       const listCfg = syncData.playlists[list.id] ?? {
         enabled: true, lastSyncTime: null, failedSongs: []
@@ -1668,6 +1782,17 @@ const syncUserPlaylists = async (username: string, signal?: AbortSignal, targetP
           // 已有有效版本且无需重新下载，直接跳过，不请求音源、不占用下载进度计数
           progress.successCount++
           continue
+        }
+
+        if (isCacheMode) {
+          const bp = await ensureCacheBackpressureClear(username, progress, currentSignal)
+          if (!bp.ok) {
+            if (!bp.aborted) {
+              backpressureAbortReason = bp.reason
+              addLog(progress, `  ⚠ ${bp.reason}`)
+            }
+            break
+          }
         }
 
         // 只有真正需要下载的才更新进度计数
@@ -1816,6 +1941,11 @@ const syncUserPlaylists = async (username: string, signal?: AbortSignal, targetP
 
     if (currentSignal.aborted) {
       const resultMsg = `已暂停/终止同步: 增加 ${totalAdded} 首，减少 ${totalDeleted} 首，失败 ${totalFailed} 首`
+      addLog(progress, resultMsg)
+      syncData.lastSyncResult = resultMsg
+      saveSyncDownloadData(username, syncData)
+    } else if (backpressureAbortReason) {
+      const resultMsg = `已中止同步（${backpressureAbortReason}）: 增加 ${totalAdded} 首，减少 ${totalDeleted} 首，失败 ${totalFailed} 首`
       addLog(progress, resultMsg)
       syncData.lastSyncResult = resultMsg
       saveSyncDownloadData(username, syncData)

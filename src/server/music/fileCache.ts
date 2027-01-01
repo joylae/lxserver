@@ -368,11 +368,11 @@ export const cacheProgress: Map<string, { progress: number; status: string; tota
 
 export const getProgressKey = (songKey: string, username?: string) => JSON.stringify([username && username !== 'default' ? username : '_open', songKey])
 const cacheUsageGuard = new CacheUsageGuard()
-const cacheWriteScope = new AsyncLocalStorage<Map<string, () => void>>()
+const cacheWriteScope = new AsyncLocalStorage<{ files: Map<string, () => void>; handoffMs: number }>()
 const protectCachePath = (file: string) => {
     const scope = cacheWriteScope.getStore()
     const resolved = path.resolve(file)
-    if (scope && !scope.has(resolved)) scope.set(resolved, cacheUsageGuard.acquire(file))
+    if (scope && !scope.files.has(resolved)) scope.files.set(resolved, cacheUsageGuard.acquire(file, scope.handoffMs))
 }
 const DEFAULT_MAX_CONCURRENT_DOWNLOADS = 2
 const MIN_CONCURRENT_DOWNLOADS = 1
@@ -577,6 +577,8 @@ export interface DownloadProvenance {
     onComplete?: (info: { filename: string; subPath: string; lyricFilename?: string; fullPath: string }) => void
     /** 显式指定目标缓存根目录（'root' | 'data'）；未传时沿用 getUserCacheLocation(username) */
     location?: string
+    /** 后台预热下载不保留 30 秒播放交接保护窗口，上传校验通过后可立即参与配额淘汰 */
+    skipUsageHandoff?: boolean
 }
 
 class CacheIndexManager {
@@ -3608,8 +3610,9 @@ export const downloadAndCache = (...args: Parameters<typeof downloadAndCacheImpl
     let releaseWrite: () => void
     try { releaseWrite = beginCloudBackup() } catch (error) { return Promise.reject(error) }
     const protectedFiles = new Map<string, () => void>()
+    const handoffMs = provenance.skipUsageHandoff === true ? 0 : 30000
     const cleanupLocation = targetLocation || getUserCacheLocation(username)
-    const job = cacheWriteScope.run(protectedFiles, async () => {
+    const job = cacheWriteScope.run({ files: protectedFiles, handoffMs }, async () => {
         const releaseSlot = await downloadSemaphore.acquire(signal)
         try {
             if (signal?.aborted) throw new Error('Aborted')
@@ -3621,7 +3624,11 @@ export const downloadAndCache = (...args: Parameters<typeof downloadAndCacheImpl
         for (const release of protectedFiles.values()) release()
         // Let promise consumers open the file before it becomes eligible for eviction.
         if (!onlyDownload && !provenance.customTargetDir && !isRemasterStage(username)) {
-            setTimeout(() => void cleanupUserCache(username && username !== 'default' ? username : '_open', cleanupLocation, false).catch(error => console.error('[cache] deferred cleanup failed:', error)), 31000).unref()
+            if (handoffMs === 0) {
+                void cleanupUserCache(username && username !== 'default' ? username : '_open', cleanupLocation, false).catch(error => console.error('[cache] immediate cleanup failed:', error))
+            } else {
+                setTimeout(() => void cleanupUserCache(username && username !== 'default' ? username : '_open', cleanupLocation, false).catch(error => console.error('[cache] deferred cleanup failed:', error)), handoffMs + 1000).unref()
+            }
         }
         releaseWrite()
         if (downloadJobs.get(key)?.promise === job) downloadJobs.delete(key)
