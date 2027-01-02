@@ -162,6 +162,7 @@ const config: LX.Config = {
   'openlist.externalUrl': '', // OpenList 外网地址(留空则同 openlist.endpoint)
   'openlist.signExpireHours': 6, // OpenList /d/ 直链签名有效期(小时)，0=不过期
   'openlist.backupSystemConfig': false, // 是否把系统配置(config.js)同步备份到 OpenList
+  'openlist.recoveryManifest': true, // 是否向 OpenList 发布 _system/recovery 灾备清单
 }
 
 export default config

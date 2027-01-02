@@ -189,6 +189,11 @@ export class OpenListClient {
       || msg.includes('已存在')
       || msg.includes('405')
     if (code !== 200 && !alreadyExists) {
+      // 虚拟 VFS 父级目录（如顶层 Alias 命名空间）不支持 mkdir，若远端路径已可读则视为已存在。
+      try {
+        await this.getFileInfo(dir)
+        return
+      } catch { /* 非已存在虚拟目录，继续抛出原错误 */ }
       throw new Error('OpenList 创建目录失败：' + (data?.message || data?.code || resp.status))
     }
   }

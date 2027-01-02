@@ -1497,4 +1497,45 @@ test('手动删除 music 与 cache 曲目直接本地加 OpenList 双删（含�
     id: 'tx_evict1', songmid: 'evict1', source: 'tx', name: '自动淘汰曲', singer: '歌手乙', albumName: '专辑乙', interval: '00:08',
   }, 'flac')
   assert.equal(afterWebCheck.exists, false, 'deleted cloud track must no longer resolve for playback')
+
+  // E) openlist.recoveryManifest=false skips _system/recovery manifest publication during full sync
+  mockOpenList.remote.clear()
+  ;(globalThis as any).lx.config['openlist.recoveryManifest'] = false
+  const noRecSummary = await openlistBackup.runSyncNow()
+  assert.deepEqual(noRecSummary.errors, [])
+  assert.equal(
+    [...mockOpenList.remote.keys()].some(k => k.includes('/_system/recovery/')),
+    false,
+    'openlist.recoveryManifest=false must not write any _system/recovery files to cloud',
+  )
+})
+
+test('OpenListClient.ensureDir 兼容顶层虚拟命名空间父目录不支持 mkdir 的场景', async t => {
+  const { OpenListClient } = require('../../src/server/openlist/openlistClient') as typeof import('../../src/server/openlist/openlistClient')
+  const mkdirCalls: string[] = []
+  const srv = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = []
+    for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c))
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}
+    const json = (data: any, code = 200) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ code, message: code === 200 ? 'success' : 'storage not found', data }))
+    }
+    if (req.url === '/api/fs/mkdir') {
+      mkdirCalls.push(body.path)
+      if (body.path === '/joylae') return json(null, 500) // virtual VFS parent has no backing storage
+      return json({})
+    }
+    if (req.url === '/api/fs/get') {
+      if (body.path === '/joylae') return json({ name: 'joylae', is_dir: true, size: 0 })
+      return json(null, 404)
+    }
+    json(null, 404)
+  })
+  await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve))
+  t.after(() => { srv.closeAllConnections(); srv.close() })
+  const baseUrl = `http://127.0.0.1:${(srv.address() as any).port}`
+  const cl = new OpenListClient({ endpoint: baseUrl, username: '', password: '', token: 'tok', root: '/' })
+  await cl.ensureDir('/joylae/music/子目录')
+  assert.deepEqual(mkdirCalls, ['/joylae', '/joylae/music', '/joylae/music/子目录'])
 })

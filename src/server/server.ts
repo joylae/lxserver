@@ -10313,6 +10313,7 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
             'openlist.externalUrl': global.lx.config['openlist.externalUrl'] || global.lx.config['openlist.endpoint'] || '',
             'openlist.signExpireHours': global.lx.config['openlist.signExpireHours'] ?? 6,
             'openlist.backupSystemConfig': global.lx.config['openlist.backupSystemConfig'] === true,
+            'openlist.recoveryManifest': global.lx.config['openlist.recoveryManifest'] !== false,
             subsonicPortConflict: global.lx.subsonicPortConflict || null,
             restoreMaintenance: global.lx.restoreMaintenance === true,
             configFilePath: global.lx.configPath || process.env.CONFIG_PATH || path.join(global.lx.dataPath, 'config.js'),
@@ -10607,6 +10608,7 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
               // 0 允许（=不过期），上限 30 天，避免误填永久凭据
               if (newConfig['openlist.signExpireHours'] !== undefined) global.lx.config['openlist.signExpireHours'] = Math.min(720, Math.max(0, Math.floor(Number(newConfig['openlist.signExpireHours']) || 0)))
               if (newConfig['openlist.backupSystemConfig'] !== undefined) global.lx.config['openlist.backupSystemConfig'] = newConfig['openlist.backupSystemConfig']
+              if (newConfig['openlist.recoveryManifest'] !== undefined) global.lx.config['openlist.recoveryManifest'] = newConfig['openlist.recoveryManifest'] !== false
 
               if (newConfig['snapshot.backupPath'] !== undefined) {
                 try {

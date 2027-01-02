@@ -638,5 +638,6 @@ declare namespace LX {
     'openlist.signExpireHours'?: number
     /** 是否把系统配置(config.js)同步备份到 OpenList（全局开关，开启后每次同步会上传 config.js 到 <root>/_system/config.js） */
     'openlist.backupSystemConfig'?: boolean
+    'openlist.recoveryManifest'?: boolean
   }
 }

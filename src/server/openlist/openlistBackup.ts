@@ -3309,7 +3309,7 @@ async function runSyncImpl(opts: { user?: string; folder?: 'cache' | 'music' | '
   // publishRecoveryManifest 内部先算本地指纹：与云端上一份相同即零写入、零对象探测、零历史遍历；
   // 只有内容变化时才补新增的按 hash 内容寻址对象并写 history + latest 两个小文件。
   // 因此这里按同步周期调用不会随歌单/数据库累加数据线性增长开销；
-  if (!summary.errors.length && !opts.user && !opts.folder) {
+  if (!summary.errors.length && !opts.user && !opts.folder && (global.lx.config as any)?.['openlist.recoveryManifest'] !== false) {
     try { await publishRecoveryManifest(cl) } catch (e: any) { summary.errors.push('recovery-manifest: ' + (e?.message || e)) }
   }
   return summary
