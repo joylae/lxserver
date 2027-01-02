@@ -1382,3 +1382,119 @@ test('存量迁移防远端碰撞自动消歧、迁纯云端歌词并软删旧�
   const oldAttAfter = openlistBackupDb.getBackupDb().prepare('SELECT deleted_at FROM openlist_backup_attachments WHERE id = ?').get(oldAtt.id) as { deleted_at: number | null }
   assert.ok(oldAttAfter?.deleted_at, 'old joylae/music attachment row must be soft-deleted after migration')
 })
+
+test('手动删除 music 与 cache 曲目直接本地加 OpenList 双删（含仅存云端残留），而自动配额淘汰仅删本地保留云端', async t => {
+  const { mockOpenList } = await createSandbox(t, {
+    'backup.openlist.types': [],
+    'user.enableCacheSizeLimit': true,
+    'user.cacheSizeLimit': 1, // 1 MiB quota for automatic cache eviction check
+    'openlist.userBackups': JSON.stringify([
+      { user: 'joylae', enabled: true, backupCache: true, backupDownload: true, backupSnapshot: false, mode: 'upload' },
+    ]),
+  })
+
+  const musicDir = fileCache.getCacheDir('joylae', true, 'data')
+  const cacheDir = fileCache.getCacheDir('joylae', false, 'data')
+  fs.mkdirSync(musicDir, { recursive: true })
+  fs.mkdirSync(cacheDir, { recursive: true })
+
+  // 1) Manual download in music/ with .lrc sidecar
+  const bufDl = makeAudioFixture({ ext: 'flac', durationSec: 8, title: '双删下载曲', artist: '歌手甲', album: '专辑甲' })
+  const dlBase = '双删下载曲 - 歌手甲 - flac - 专辑甲'
+  const dlName = `${dlBase}.flac`
+  const dlLrcName = `${dlBase}.lrc`
+  const dlLocal = path.join(musicDir, dlName)
+  const dlLrcLocal = path.join(musicDir, dlLrcName)
+  fs.writeFileSync(dlLocal, bufDl)
+  fs.writeFileSync(dlLrcLocal, '[00:00.00]双删歌词')
+  fileCache.indexManager.update('joylae', {
+    id: 'wy_dl_del1', songmid: 'dl_del1', source: 'wy', name: '双删下载曲', singer: '歌手甲', album: '专辑甲',
+    interval: '00:08', quality: 'flac', filename: dlName, lyricFilename: dlLrcName, hasLyric: true,
+    folder: 'music', mtime: Date.now() - 20000, size: bufDl.length, ext: 'flac',
+  }, 'music', 'data')
+  openlistBackup.onFileCached('joylae', 'music', dlLocal, {
+    source: 'wy', songmid: 'wy_dl_del1', quality: 'flac', origin: 'platform', explicit: true,
+  })
+
+  // 2) Two cached tracks in cache/ (~700 KiB each => ~1.4 MiB > 1 MiB quota!)
+  const bufOldCache = makeAudioFixture({ ext: 'flac', durationSec: 8, title: '自动淘汰曲', artist: '歌手乙', album: '专辑乙' })
+  const oldCacheName = '自动淘汰曲 - 歌手乙 - flac - 专辑乙.flac'
+  const oldCacheLocal = path.join(cacheDir, oldCacheName)
+  fs.writeFileSync(oldCacheLocal, bufOldCache)
+  const oldTime = new Date(Date.now() - 3600_000)
+  fs.utimesSync(oldCacheLocal, oldTime, oldTime)
+  fileCache.indexManager.update('joylae', {
+    id: 'tx_evict1', songmid: 'evict1', source: 'tx', name: '自动淘汰曲', singer: '歌手乙', album: '专辑乙',
+    interval: '00:08', quality: 'flac', filename: oldCacheName,
+    folder: 'cache', mtime: oldTime.getTime(), size: bufOldCache.length, ext: 'flac',
+  }, 'cache', 'data')
+  openlistBackup.onFileCached('joylae', 'cache', oldCacheLocal, {
+    source: 'tx', songmid: 'tx_evict1', quality: 'flac', origin: 'platform', explicit: true,
+  })
+
+  const bufNewCache = makeAudioFixture({ ext: 'flac', durationSec: 8, title: '手动双删缓存曲', artist: '歌手丙', album: '专辑丙' })
+  const newCacheName = '手动双删缓存曲 - 歌手丙 - flac - 专辑丙.flac'
+  const newCacheLocal = path.join(cacheDir, newCacheName)
+  fs.writeFileSync(newCacheLocal, bufNewCache)
+  fileCache.indexManager.update('joylae', {
+    id: 'tx_c_del1', songmid: 'c_del1', source: 'tx', name: '手动双删缓存曲', singer: '歌手丙', album: '专辑丙',
+    interval: '00:08', quality: 'flac', filename: newCacheName,
+    folder: 'cache', mtime: Date.now(), size: bufNewCache.length, ext: 'flac',
+  }, 'cache', 'data')
+  openlistBackup.onFileCached('joylae', 'cache', newCacheLocal, {
+    source: 'tx', songmid: 'tx_c_del1', quality: 'flac', origin: 'platform', explicit: true,
+  })
+
+  await waitForOpenListIdle()
+  await openlistBackup.verifyPending()
+  await new Promise(r => setTimeout(r, 300))
+
+  // A) Automatic quota cleanup after verifyPending MUST evict oldCacheLocal locally while KEEPING its OpenList cloud backup!
+  assert.equal(fs.existsSync(oldCacheLocal), false, 'older cache track should be evicted locally by 1 MiB quota')
+  assert.ok(mockOpenList.remote.has(`/lx/joylae/cache/${oldCacheName}`), 'automatic quota eviction must preserve OpenList cloud copy')
+  assert.equal(openlistBackupDb.getBackupByLocalPath('joylae', 'cache', oldCacheLocal)?.status, 'verified')
+
+  // B) Manual delete of music track -> deletes BOTH local files (.flac + .lrc) AND OpenList remote files + DB rows
+  assert.ok(mockOpenList.remote.has(`/lx/joylae/music/${dlName}`))
+  assert.ok(mockOpenList.remote.has(`/lx/joylae/music/${dlLrcName}`))
+  const rmMusicLocal = fileCache.removeCacheFile(dlName, 'joylae', 'music')
+  assert.equal(rmMusicLocal.deleted, true)
+  assert.equal(rmMusicLocal.filePath, dlLocal)
+  const rmMusicCloud = await openlistBackup.deleteOpenlistBackupsForManualRemove('joylae', [{
+    filename: dlName, folder: rmMusicLocal.folder || 'music', localPath: rmMusicLocal.filePath,
+  }])
+  assert.equal(rmMusicCloud.deleted, 1)
+  assert.deepEqual(rmMusicCloud.remoteFailed, [])
+  assert.equal(fs.existsSync(dlLocal), false)
+  assert.equal(fs.existsSync(dlLrcLocal), false)
+  assert.equal(mockOpenList.remote.has(`/lx/joylae/music/${dlName}`), false, 'manual delete must remove music audio from OpenList')
+  assert.equal(mockOpenList.remote.has(`/lx/joylae/music/${dlLrcName}`), false, 'manual delete must remove music .lrc attachment from OpenList')
+  assert.ok(openlistBackupDb.getBackupByLocalPath('joylae', 'music', dlLocal)?.deleted_at, 'music backup row must be soft-deleted')
+
+  // C) Manual delete of retained cache track -> deletes BOTH local cache file AND OpenList remote copy + DB row
+  const rmCacheLocal = fileCache.removeCacheFile(newCacheName, 'joylae', 'cache')
+  assert.equal(rmCacheLocal.deleted, true)
+  const rmCacheCloud = await openlistBackup.deleteOpenlistBackupsForManualRemove('joylae', [{
+    filename: newCacheName, folder: 'cache', localPath: rmCacheLocal.filePath,
+  }])
+  assert.equal(rmCacheCloud.deleted, 1)
+  assert.deepEqual(rmCacheCloud.remoteFailed, [])
+  assert.equal(fs.existsSync(newCacheLocal), false)
+  assert.equal(mockOpenList.remote.has(`/lx/joylae/cache/${newCacheName}`), false, 'manual delete of cache track must remove OpenList copy')
+  assert.ok(openlistBackupDb.getBackupByLocalPath('joylae', 'cache', newCacheLocal)?.deleted_at)
+
+  // D) Manual delete when local file is ALREADY absent (cloud-only residual) -> still removes OpenList remote copy + DB row
+  const rmCloudOnlyLocal = fileCache.removeCacheFile(oldCacheName, 'joylae', 'cache')
+  assert.equal(rmCloudOnlyLocal.deleted, false)
+  const rmCloudOnly = await openlistBackup.deleteOpenlistBackupsForManualRemove('joylae', [{
+    filename: oldCacheName, folder: 'cache',
+  }])
+  assert.equal(rmCloudOnly.deleted, 1)
+  assert.deepEqual(rmCloudOnly.remoteFailed, [])
+  assert.equal(mockOpenList.remote.has(`/lx/joylae/cache/${oldCacheName}`), false, 'cloud-only residual must also be deleted from OpenList')
+  assert.ok(openlistBackupDb.getBackupByLocalPath('joylae', 'cache', oldCacheLocal)?.deleted_at)
+  const afterWebCheck = await openlistBackup.resolveWebOpenlistPlaybackCache('joylae', {
+    id: 'tx_evict1', songmid: 'evict1', source: 'tx', name: '自动淘汰曲', singer: '歌手乙', albumName: '专辑乙', interval: '00:08',
+  }, 'flac')
+  assert.equal(afterWebCheck.exists, false, 'deleted cloud track must no longer resolve for playback')
+})

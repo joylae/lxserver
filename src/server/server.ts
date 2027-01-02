@@ -57,7 +57,7 @@ import formidable from 'formidable'
 import musicSdkRaw from '@/modules/utils/musicSdk/index.js'
 const musicSdk = musicSdkRaw as any
 import { initUserApis, unloadUserApis, callUserApiGetMusicUrl, isSourceSupported, getLoadedApis, getLoadedApisCount } from './sources/userApi'
-import { startVerifyScheduler, runSyncNow, listBackups, startOpenlistMetadata, openlistMetadataStatus, cancelMetadata, retryBackup, deleteOpenlistBackups, registerFileCacheSyncHook, restoreOpenlistData, triggerBackfillUploadDelete, requestEventSync, relocateOpenlistBackupRoot } from '@/server/openlist/openlistBackup'
+import { startVerifyScheduler, runSyncNow, listBackups, startOpenlistMetadata, openlistMetadataStatus, cancelMetadata, retryBackup, deleteOpenlistBackups, deleteOpenlistBackupsForManualRemove, registerFileCacheSyncHook, restoreOpenlistData, triggerBackfillUploadDelete, requestEventSync, relocateOpenlistBackupRoot } from '@/server/openlist/openlistBackup'
 import { softDeleteLocalFileByPath } from '@/server/openlist/openlistBackupDb'
 import { getOpenlistRecoveryHistory, startOpenlistRestore, listRestoreTasks, cancelRestoreTask, rollbackRestoreTask, deleteRestoreTask } from '@/server/openlist/openlistBackup'
 import { planCacheRename, applyCacheRename } from '@/server/openlist/openlistRenameSync'
@@ -4903,7 +4903,7 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
           username = verified
         }
 
-        void readBody(req).then(body => {
+        void readBody(req).then(async body => {
           try {
             const { folder = 'music', subPath, deleteSongs = false } = JSON.parse(body)
             if (!subPath) {
@@ -4911,7 +4911,24 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
               res.end(JSON.stringify({ success: false, message: '缺少 subPath 参数' }))
               return
             }
-            const result = fileCache.deleteSubDirectory(username, folder, subPath.trim(), !!deleteSongs)
+            const targetFolder = folder === 'cache' ? 'cache' : 'music'
+            const result = fileCache.deleteSubDirectory(username, targetFolder, subPath.trim(), !!deleteSongs)
+            if (result.success && deleteSongs && Array.isArray((result as any).deletedPaths) && (result as any).deletedPaths.length > 0) {
+              const cloudRes = await deleteOpenlistBackupsForManualRemove(
+                username,
+                (result as any).deletedPaths.map((localPath: string) => ({ folder: targetFolder, localPath })),
+              )
+              if (cloudRes.remoteFailed.length > 0) {
+                res.writeHead(207, { 'Content-Type': 'application/json' })
+                res.end(JSON.stringify({
+                  ...result,
+                  cloudDeleted: cloudRes.deleted,
+                  cloudFailed: cloudRes.remoteFailed,
+                  message: `本地目录已删除，但部分 OpenList 云端备份删除失败: ${cloudRes.remoteFailed[0]}`,
+                }))
+                return
+              }
+            }
             res.writeHead(result.success ? 200 : 400, { 'Content-Type': 'application/json' })
             res.end(JSON.stringify(result))
           } catch (e: any) {
@@ -5741,7 +5758,7 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
           }
           username = verified
         }
-        void readBody(req).then(body => {
+        void readBody(req).then(async body => {
           try {
             const payload = JSON.parse(body)
             const legacyFilenames = payload.filenames
@@ -5764,9 +5781,16 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
             for (const item of deleteItems) {
               try {
                 const result = fileCache.removeCacheFile(item.filename, username, item.folder)
-                if (result.deleted) {
+                const cloudRes = await deleteOpenlistBackupsForManualRemove(username, [{
+                  filename: item.filename,
+                  folder: result.folder || item.folder,
+                  localPath: result.filePath,
+                }])
+                if (cloudRes.remoteFailed.length > 0) {
+                  failures.push({ ...item, message: `OpenList 云端删除失败: ${cloudRes.remoteFailed[0]}` })
+                } else if (result.deleted || cloudRes.deleted > 0) {
                   deletedCount++
-                  accessLog.info(`music file deleted user=${username} folder=${result.folder} filename=${JSON.stringify(item.filename)}`)
+                  accessLog.info(`music file deleted user=${username} folder=${result.folder || item.folder || 'auto'} filename=${JSON.stringify(item.filename)} cloudDeleted=${cloudRes.deleted}`)
                 } else {
                   failures.push({ ...item, message: 'File not found' })
                 }

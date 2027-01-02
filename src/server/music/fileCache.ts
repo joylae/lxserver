@@ -562,6 +562,7 @@ export const READ_THROUGH_STAGING_DIR = '.lx-read-through'
 export interface RemoveCacheFileResult {
     deleted: boolean
     folder?: CacheFolder
+    filePath?: string
 }
 
 export interface DownloadProvenance {
@@ -2950,7 +2951,7 @@ export const removeCacheFile = (filename: string, username?: string, requestedFo
         items: deletedItems,
     })
 
-    return { deleted: true, folder }
+    return { deleted: true, folder, filePath }
     } finally {
         releaseBackup()
     }
@@ -6080,7 +6081,10 @@ export const deleteSubDirectory = (username: string | undefined, folder: 'cache'
             })
         }
 
-        return { success: true, affectedCount: affectedItems.length, action: 'deleted' }
+        const deletedPaths = deletedItems
+            .filter(it => !it.isLyric && it.oldLocalPath)
+            .map(it => it.oldLocalPath!)
+        return { success: true, affectedCount: affectedItems.length, action: 'deleted', deletedPaths }
     } else {
         // Move songs and lyrics to root
         let movedCount = 0

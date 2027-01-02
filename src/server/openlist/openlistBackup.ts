@@ -3459,7 +3459,7 @@ export async function deleteOpenlistBackups(ids: number[], skipMainRemote = fals
       // 附件：删远端（仅当无其它活跃记录引用同一远端路径）+ 删本地
       for (const a of atts) {
         if (unlinkAttachment(id, a.id) > 0) continue
-        db.prepare('UPDATE openlist_backup_attachments SET deleted_at = ?, status = ? WHERE id = ?').run(ts, 'deleted', a.id)
+        softDeleteAttachmentRow(a.id)
         if (a.local_path && fs.existsSync(a.local_path) && countLocalPathRefs(a.local_path, id, a.id) === 0) {
           try { fs.unlinkSync(a.local_path); softDeleteLocalFile(row.user, a.local_path) } catch { /* ignore */ }
         }
@@ -3480,4 +3480,129 @@ export async function deleteOpenlistBackups(ids: number[], skipMainRemote = fals
     }
     return { deleted, remoteRemoved, remoteFailed }
   } finally { release(); pumpUploads() }
+}
+
+export async function deleteOpenlistBackupsForManualRemove(
+  username: string,
+  items: Array<{ filename?: string; folder?: 'cache' | 'music'; localPath?: string }>,
+): Promise<{ deleted: number; remoteRemoved: number; remoteFailed: string[] }> {
+  const cfg = getConfig()
+  if (!cfg.enable || !items.length) return { deleted: 0, remoteRemoved: 0, remoteFailed: [] }
+  ensureBackupTables()
+
+  const dbUser = normalizeUser(username)
+  const matchedIds = new Set<number>()
+
+  for (const item of items) {
+    const folders: Array<'cache' | 'music'> = item.folder ? [item.folder] : ['music', 'cache']
+    const candidatePaths = new Set<string>()
+    if (item.localPath) candidatePaths.add(path.resolve(item.localPath))
+
+    const rel = typeof item.filename === 'string' ? item.filename.trim() : ''
+    if (rel && !rel.includes('\0') && !path.isAbsolute(rel) && !path.win32.isAbsolute(rel)) {
+      for (const f of folders) {
+        for (const loc of ['data', 'root']) {
+          const dir = getCacheDir(dbUser, f === 'music', loc, false)
+          if (!dir) continue
+          const baseDir = path.resolve(dir)
+          const resolved = path.resolve(baseDir, rel)
+          if (isSubPath(resolved, baseDir) && resolved !== baseDir) {
+            candidatePaths.add(resolved)
+          }
+        }
+      }
+    }
+
+    for (const lp of candidatePaths) {
+      for (const f of folders) {
+        const r = getBackupByLocalPath(dbUser, f, lp)
+        if (r && !r.deleted_at) matchedIds.add(r.id)
+      }
+      const sysRow = getBackupByLocalPath('_system', 'data', lp)
+      if (sysRow && !sysRow.deleted_at) matchedIds.add(sysRow.id)
+    }
+  }
+
+  if (!matchedIds.size) return { deleted: 0, remoteRemoved: 0, remoteFailed: [] }
+
+  const cl = getClient()
+  const remoteFailed: string[] = []
+  let deleted = 0
+  let remoteRemoved = 0
+
+  for (const id of matchedIds) {
+    const initialRow = getBackupById(id)
+    if (!initialRow || initialRow.deleted_at) continue
+
+    for (let idx = uploadQueue.length - 1; idx >= 0; idx--) {
+      const q = uploadQueue[idx]
+      if ((q.kind === 'file' && q.id === id) || (q.kind === 'att' && q.row?.backup_file_id === id)) {
+        uploadQueue.splice(idx, 1)
+        enqueuedIds.delete(`${q.kind === 'file' ? 'f' : 'a'}:${q.id}`)
+      }
+    }
+
+    const waitDeadline = Date.now() + 5000
+    while (
+      Date.now() < waitDeadline
+      && (enqueuedIds.has(`f:${id}`) || listAttachments(id).some(a => enqueuedIds.has(`a:${a.id}`)))
+    ) {
+      await sleep(100)
+    }
+    if (enqueuedIds.has(`f:${id}`) || listAttachments(id).some(a => enqueuedIds.has(`a:${a.id}`))) {
+      remoteFailed.push(`${initialRow.remote_path} (文件正在上传，请稍后删除)`)
+      continue
+    }
+
+    const row = getBackupById(id)
+    if (!row || row.deleted_at) continue
+    const atts = listAttachments(id)
+    const paths = new Set(
+      atts
+        .filter(a => a.remote_path && countRemotePathRefs(a.remote_path, id, a.id) === 0)
+        .map(a => a.remote_path),
+    )
+    if (row.remote_path && countRemotePathRefs(row.remote_path, id, -1) === 0) {
+      paths.add(row.remote_path)
+    }
+
+    let failed = false
+    for (const remote of paths) {
+      if (!remote) continue
+      try {
+        if (!cl) throw new Error('OpenList 未连接')
+        await cl.remove(remote)
+        remoteRemoved++
+      } catch (e: any) {
+        if (e instanceof OpenListNotFoundError) continue
+        remoteFailed.push(`${remote} (${e?.message || e})`)
+        failed = true
+        break
+      }
+    }
+    if (failed) continue
+
+    for (const a of atts) {
+      if (unlinkAttachment(id, a.id) > 0) continue
+      softDeleteAttachmentRow(a.id)
+      if (a.local_path) {
+        if (fs.existsSync(a.local_path) && countLocalPathRefs(a.local_path, id, a.id) === 0) {
+          try { fs.unlinkSync(a.local_path) } catch { /* ignore */ }
+        }
+        softDeleteLocalFile(row.user, a.local_path)
+      }
+    }
+    softDeleteBackupRow(id)
+    if (row.local_path) {
+      if (row.folder_type === 'cache' && fs.existsSync(row.local_path) && countLocalPathRefs(row.local_path, id, -1) === 0) {
+        try { fs.unlinkSync(row.local_path) } catch { /* ignore */ }
+      }
+      softDeleteLocalFile(row.user, row.local_path)
+    }
+    removeLocalCache(row)
+    deleted++
+  }
+
+  pumpUploads()
+  return { deleted, remoteRemoved, remoteFailed }
 }

@@ -4944,8 +4944,9 @@ class App {
         const selected = (hidden && hidden.value ? hidden.value.split(',').map(s => s.trim()).filter(Boolean) : [])
         const dirsContainer = document.getElementById('openlist-user-dirs')
         if (!dirsContainer) return
-        const map = {}
-            ; (backups || []).forEach(b => { map[b.user] = b })
+        const map = Object.assign({}, this._olbUserBackupsMap || {})
+            ; (backups || []).forEach(b => { if (b && b.user) map[b.user] = b })
+        this._olbUserBackupsMap = map
         const prev = {}
         selected.forEach(u => {
             const d = document.getElementById('openlist-dl-sw-' + u)
@@ -5032,12 +5033,21 @@ class App {
     collectOpenlistUserBackups() {
         const hidden = document.querySelector('input[name="openlist.userBackupUsers"]')
         const selected = (hidden && hidden.value ? hidden.value.split(',').map(s => s.trim()).filter(Boolean) : [])
+        const prevMap = this._olbUserBackupsMap || {}
         return JSON.stringify(selected.map(u => {
+            const existing = prevMap[u] || {}
             const d = document.getElementById('openlist-dl-sw-' + u)
             const c = document.getElementById('openlist-ca-sw-' + u)
             const s = document.getElementById('openlist-snap-sw-' + u)
             const m = document.getElementById('openlist-mode-' + u)
-            return { user: u, enabled: true, backupDownload: false, backupCache: c ? !!c.checked : false, backupSnapshot: false, mode: (m ? m.value : 'upload') }
+            return {
+                user: u,
+                enabled: existing.enabled !== false,
+                backupDownload: d ? !!d.checked : (existing.backupDownload === true),
+                backupCache: c ? !!c.checked : false,
+                backupSnapshot: s ? !!s.checked : (existing.backupSnapshot === true),
+                mode: (m ? m.value : (existing.mode || 'upload')),
+            }
         }))
     }
 
